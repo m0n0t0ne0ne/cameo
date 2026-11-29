@@ -1,5 +1,7 @@
 package io.github.m0n0t0ne0ne.floatbar
 
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.Manifest
 import android.app.Activity
 import android.app.WallpaperManager
@@ -35,7 +37,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -66,7 +67,7 @@ class MainActivity : Activity() {
     private var backCallback: Any? = null
 
     // Main page
-    private lateinit var showSwitch: Switch
+    private lateinit var showSwitch: SysSwitch
     private lateinit var permissionCard: View
     private lateinit var previewBox: FrameLayout
     private lateinit var previewOpen: BarView
@@ -75,7 +76,7 @@ class MainActivity : Activity() {
     private var barColours: ColourPicker? = null
     private var dotColours: ColourPicker? = null
     private var opacitySeek: SeekBar? = null
-    private lateinit var outlineSwitch: Switch
+    private lateinit var outlineSwitch: SysSwitch
     private lateinit var iconControl: Segmented
     private lateinit var appsStrip: LinearLayout
     private lateinit var appsCount: TextView
@@ -110,15 +111,23 @@ class MainActivity : Activity() {
     private val io = Executors.newSingleThreadExecutor()
 
     // ---- Palette ----
-    private val bg = Color.parseColor("#0B0B0B")
-    private val surface = Color.parseColor("#161616")
-    private val sunken = Color.parseColor("#0B0B0B")
-    private val hairline = Color.parseColor("#242424")
-    private val fg = Color.parseColor("#EEEEEE")
+    // Taken from the phone's own Settings app: true black behind #1B1B1C tiles, black gaps between
+    // rows, and switches/sliders in the light and dark wallpaper accent (Material You).
+    private val bg = Color.BLACK
+    private val surface = Color.parseColor("#1B1B1C")
+    private val raised = Color.parseColor("#2A2A2B")
+    private val sunken = Color.BLACK
+    private val hairline = Color.BLACK
+    private val fg = Color.parseColor("#F3F0F1")
     private val red = Color.parseColor("#D71921")
-    private val muted = Color.parseColor("#8E8E8E")
-    private val faint = Color.parseColor("#5E5E5E")
+    private val muted = Color.parseColor("#929091")
+    private val faint = Color.parseColor("#5E5D5E")
+    private val off = Color.parseColor("#3A393A")
     private val good = Color.parseColor("#7FD18B")
+    private val accentLight by lazy { getColor(android.R.color.system_accent1_100) }
+    private val accentDark by lazy { getColor(android.R.color.system_accent1_900) }
+    private val sliderOn by lazy { getColor(android.R.color.system_accent1_200) }
+    private val sliderOff by lazy { (sliderOn and 0x00FFFFFF) or (0x4D shl 24) }
 
     private fun dp(v: Float) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -275,9 +284,19 @@ class MainActivity : Activity() {
         val seek = SeekBar(this).also { opacitySeek = it }.apply {
             max = 60
             progress = ((prefs.barOpacity - 0.4f) * 100).roundToInt()
-            progressTintList = ColorStateList.valueOf(red)
-            thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#3A3A3A"))
+            // Solid 2dp track and an 18dp thumb, like the system Settings sliders (the stock
+            // SeekBar fades its unfilled track).
+            fun line(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(1f).toFloat(); setSize(0, dp(2f)) }
+            progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
+                line(sliderOff),
+                android.graphics.drawable.ClipDrawable(line(sliderOn), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL),
+            )).apply {
+                setId(0, android.R.id.background); setId(1, android.R.id.progress)
+                setLayerGravity(0, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
+                setLayerGravity(1, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
+            }
+            thumb = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(sliderOn); setSize(dp(18f), dp(18f)) }
+            splitTrack = false
             setPadding(dp(10f), 0, dp(10f), 0)
             contentDescription = "Bar opacity"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -588,7 +607,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(dp(44f), dp(44f)))
         top.addView(text("APPS", 26f, fg, Fonts.dot).apply { letterSpacing = 0.14f },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4f) })
-        counter = text("", 15f, red, Fonts.dot).apply { letterSpacing = 0.08f }
+        counter = text("", 15f, accentLight, Fonts.dot).apply { letterSpacing = 0.08f }
         top.addView(counter)
         h.addView(top)
 
@@ -610,7 +629,7 @@ class MainActivity : Activity() {
         h.addView(orderList, lp(top = 4f))
         undoRow = row().apply {
             setPadding(dp(16f), 0, dp(6f), 0)
-            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(Color.parseColor("#242424")) }
+            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(raised) }
             visibility = View.GONE
         }
         undoText = text("", 14f, fg, Fonts.sans).apply { isSingleLine = true }
@@ -715,12 +734,15 @@ class MainActivity : Activity() {
     private fun card() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16f), dp(2f), dp(16f), dp(2f))
+        clipToPadding = false
         background = GradientDrawable().apply { cornerRadius = dp(22f).toFloat(); setColor(surface) }
     }
 
     private fun divider() = View(this).apply {
         setBackgroundColor(hairline)
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(0.5f)))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)).apply {
+            leftMargin = -dp(16f); rightMargin = -dp(16f)
+        }
     }
 
     private fun valueText() = text("", 14f, muted, Fonts.sans)
@@ -757,17 +779,7 @@ class MainActivity : Activity() {
         addView(control, lp(top = gap))
     }
 
-    private fun switch(onChange: (Boolean) -> Unit) = Switch(this).apply {
-        thumbTintList = ColorStateList(
-            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(Color.WHITE, Color.parseColor("#9A9A9A"))
-        )
-        trackTintList = ColorStateList(
-            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(red, Color.parseColor("#3A3A3A"))
-        )
-        setOnCheckedChangeListener { _, on -> onChange(on) }
-    }
+    private fun switch(onChange: (Boolean) -> Unit) = SysSwitch(this, onChange)
 
     private fun status(label: String, color: Int) = row().apply {
         addView(View(this@MainActivity).apply {
@@ -783,18 +795,18 @@ class MainActivity : Activity() {
         isSingleLine = true
         background = RippleDrawable(
             ColorStateList.valueOf(Color.parseColor("#33FFFFFF")),
-            GradientDrawable().apply { cornerRadius = dp(18f).toFloat(); setColor(Color.parseColor("#262626")) },
+            GradientDrawable().apply { cornerRadius = dp(18f).toFloat(); setColor(raised) },
             null,
         )
         setOnClickListener { onClick() }
     }
 
-    private fun primaryButton(label: String, onClick: () -> Unit) = text(label, 16f, Color.parseColor("#111111"), Fonts.dot).apply {
+    private fun primaryButton(label: String, onClick: () -> Unit) = text(label, 16f, accentDark, Fonts.dot).apply {
         gravity = Gravity.CENTER
         letterSpacing = 0.14f
         background = RippleDrawable(
             ColorStateList.valueOf(Color.parseColor("#33000000")),
-            GradientDrawable().apply { cornerRadius = dp(24f).toFloat(); setColor(Color.parseColor("#F2F2F2")) },
+            GradientDrawable().apply { cornerRadius = dp(24f).toFloat(); setColor(accentLight) },
             null,
         )
         isClickable = true
@@ -842,13 +854,13 @@ class MainActivity : Activity() {
             val fit = opts.size <= 3
             opts.forEach { (key, label) ->
                 val on = key == selected()
-                track.addView(text(label, 14f, if (on) Color.parseColor("#111111") else Color.parseColor("#C8C8C8"), Fonts.sans).apply {
+                track.addView(text(label, 14f, if (on) accentDark else fg, Fonts.sans).apply {
                     gravity = Gravity.CENTER
                     isSingleLine = true
                     setPadding(dp(14f), 0, dp(14f), 0)
                     isSelected = on
                     contentDescription = label + if (on) ", selected" else ""
-                    background = if (on) GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(Color.parseColor("#EEEEEE")) }
+                    background = if (on) GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(accentLight) }
                     else RippleDrawable(ColorStateList.valueOf(Color.parseColor("#1FFFFFFF")), null,
                         GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(Color.WHITE) })
                     setOnClickListener {
@@ -1002,7 +1014,7 @@ class MainActivity : Activity() {
     }
 
     private fun arrow(glyph: String, desc: String, enabled: Boolean, onClick: () -> Unit) =
-        text(glyph, 14f, if (enabled) Color.parseColor("#BDBDBD") else Color.parseColor("#3A3A3A"), Fonts.sans).apply {
+        text(glyph, 14f, if (enabled) muted else off, Fonts.sans).apply {
             gravity = Gravity.CENTER
             contentDescription = desc
             isEnabled = enabled
@@ -1222,7 +1234,7 @@ class MainActivity : Activity() {
         segments.forEachIndexed { i, v ->
             v.background = GradientDrawable().apply {
                 cornerRadius = dp(2f).toFloat()
-                setColor(if (i < selected.size) Color.parseColor("#E8E8E8") else Color.parseColor("#2A2A2A"))
+                setColor(if (i < selected.size) accentLight else raised)
             }
         }
         renderAppsStrip()
@@ -1356,7 +1368,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 16dp circle: solid red when chosen, thin grey ring when not. */
+    /** 16dp circle: solid accent when chosen, thin grey ring when not. */
     private class ToggleDot(context: Context) : View(context) {
         var on = false
             set(value) { field = value; invalidate() }
@@ -1369,7 +1381,7 @@ class MainActivity : Activity() {
             val cy = height / 2f
             if (on) {
                 paint.style = Paint.Style.FILL
-                paint.color = Color.parseColor("#D71921")
+                paint.color = context.getColor(android.R.color.system_accent1_100)
                 canvas.drawCircle(cx, cy, r, paint)
             } else {
                 paint.style = Paint.Style.STROKE
@@ -1380,7 +1392,68 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Colour swatch: a filled circle, ringed in red when selected. */
+    /**
+     * An on/off switch drawn like the system Settings one (40×28dp): on is a light accent track with
+     * a dark accent thumb on the right; off is a grey track with a card-coloured thumb on the left.
+     * Setting [isChecked] calls [onChange] only when the value changes, like a platform Switch.
+     */
+    class SysSwitch(context: Context, private val onChange: (Boolean) -> Unit) : View(context) {
+        private val d = context.resources.displayMetrics.density
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val onTrack = context.getColor(android.R.color.system_accent1_100)
+        private val onThumb = context.getColor(android.R.color.system_accent1_900)
+        private val offTrack = Color.parseColor("#474647")
+        private val offThumb = Color.parseColor("#1B1B1C")
+        private var pos = 0f
+        private var anim: ValueAnimator? = null
+
+        var isChecked = false
+            set(value) {
+                if (field == value) return
+                field = value
+                anim?.cancel()
+                anim = ValueAnimator.ofFloat(pos, if (value) 1f else 0f).apply {
+                    duration = if (isAttachedToWindow) 160 else 0
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener { pos = it.animatedValue as Float; invalidate() }
+                    start()
+                }
+                if (!isAttachedToWindow) { pos = if (value) 1f else 0f }
+                onChange(value)
+            }
+
+        init {
+            isClickable = true
+            isFocusable = true
+            setPadding((8 * d).toInt(), (8 * d).toInt(), 0, (8 * d).toInt())
+            setOnClickListener { isChecked = !isChecked }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            setMeasuredDimension((40 * d).toInt() + paddingLeft + paddingRight, (28 * d).toInt() + paddingTop + paddingBottom)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val l = paddingLeft.toFloat(); val t = paddingTop.toFloat()
+            val w = 40 * d; val h = 28 * d
+            paint.color = ArgbEvaluator().evaluate(pos, offTrack, onTrack) as Int
+            canvas.drawRoundRect(l, t, l + w, t + h, h / 2, h / 2, paint)
+            val r = 12 * d
+            val cx = l + 2 * d + r + pos * (w - 4 * d - 2 * r)
+            paint.color = ArgbEvaluator().evaluate(pos, offThumb, onThumb) as Int
+            canvas.drawCircle(cx, t + h / 2, r, paint)
+        }
+
+        override fun getAccessibilityClassName(): CharSequence = android.widget.Switch::class.java.name
+
+        override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.isCheckable = true
+            info.isChecked = isChecked
+        }
+    }
+
+    /** Colour swatch: a filled circle, ringed in the system accent when selected. */
     private class Swatch(context: Context, private val color: Int, private val selected: Boolean) : View(context) {
         private val d = context.resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1392,7 +1465,7 @@ class MainActivity : Activity() {
             if (selected) {
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 2f * d
-                paint.color = Color.parseColor("#D71921")
+                paint.color = context.getColor(android.R.color.system_accent1_100)
                 canvas.drawCircle(cx, cy, r - d, paint)
             }
             val inner = r - 6f * d

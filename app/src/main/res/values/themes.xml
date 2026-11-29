@@ -4,7 +4,7 @@
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:statusBarColor">@color/bg</item>
         <item name="android:navigationBarColor">@color/bg</item>
-        <item name="android:colorAccent">@color/red</item>
+        <item name="android:colorAccent">@android:color/system_accent1_100</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:forceDarkAllowed">false</item>
         <item name="android:isLightTheme">false</item>
