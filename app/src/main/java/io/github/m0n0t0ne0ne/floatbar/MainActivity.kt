@@ -2,6 +2,7 @@ package io.github.m0n0t0ne0ne.floatbar
 
 import android.Manifest
 import android.app.Activity
+import android.app.WallpaperManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -9,11 +10,13 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
@@ -22,12 +25,15 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
+import android.view.animation.DecelerateInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
@@ -36,7 +42,15 @@ import androidx.recyclerview.widget.RecyclerView
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
-/** Settings screen: pick up to ten apps, bar colour, icon style, how apps open. */
+/**
+ * Settings. Two pages in one activity:
+ *
+ * Main: a live preview of the bar (drawn by the real [BarView]), then grouped cards for the bar's
+ * look, the apps in it, how apps open, and the system services Cameo relies on. Every change
+ * applies at once, to the preview and to the bar on screen.
+ *
+ * Apps: the bar order (drag, arrows, swipe to remove) and the list of installed apps to pick from.
+ */
 class MainActivity : Activity() {
 
     private lateinit var prefs: Prefs
@@ -45,30 +59,44 @@ class MainActivity : Activity() {
     private var shown = emptyList<AppEntry>()
     private var duplicateLabels = emptySet<String>()
 
-    private lateinit var header: View
+    // Pages
+    private lateinit var mainPage: View
+    private lateinit var appsPage: View
+    private var onAppsPage = false
+    private var backCallback: Any? = null
+
+    // Main page
+    private lateinit var showSwitch: Switch
+    private lateinit var permissionCard: View
+    private lateinit var previewBox: FrameLayout
+    private lateinit var previewOpen: BarView
+    private lateinit var previewClosed: BarView
+    private lateinit var shapeControl: Segmented
+    private var barColours: ColourPicker? = null
+    private var dotColours: ColourPicker? = null
+    private var opacitySeek: SeekBar? = null
+    private lateinit var outlineSwitch: Switch
+    private lateinit var iconControl: Segmented
+    private lateinit var appsStrip: LinearLayout
+    private lateinit var appsCount: TextView
+    private lateinit var openControl: Segmented
+    private lateinit var longPressControl: Segmented
+    private lateinit var systemCard: LinearLayout
+
+    // Apps page
+    private lateinit var appsHeader: View
     private lateinit var counter: TextView
     private lateinit var segments: List<View>
-    private lateinit var permissionRow: View
-    private lateinit var showSwitch: Switch
-    private lateinit var swatchRow: LinearLayout
-    private lateinit var iconChips: LinearLayout
-    private lateinit var openChips: LinearLayout
-    private lateinit var longPressChips: LinearLayout
     private lateinit var adapter: AppAdapter
-    private var opacitySeek: SeekBar? = null
     private lateinit var orderList: LinearLayout
     private lateinit var undoRow: LinearLayout
     private lateinit var undoText: TextView
     private var lastRemoved: Pair<Int, ComponentName>? = null
     private val hideUndo = Runnable { lastRemoved = null; undoRow.visibility = View.GONE }
-    private lateinit var barModeStatus: TextView
-    private lateinit var barModeRow: LinearLayout
-    private lateinit var hideNote: View
-    private lateinit var shizukuStatus: TextView
-    private lateinit var shizukuRow: LinearLayout
+
     private val shizukuListener: () -> Unit = {
         runOnUiThread {
-            if (::shizukuRow.isInitialized) renderShizuku()
+            if (::systemCard.isInitialized) renderSystem()
             // "Remove notifications" was waiting for Shizuku: carry on once it's connected.
             val st = Shiz.state(this)
             if (pendingRemoveNotes && (st == Shiz.State.CONNECTING || st == Shiz.State.CONNECTED)) {
@@ -81,10 +109,16 @@ class MainActivity : Activity() {
 
     private val io = Executors.newSingleThreadExecutor()
 
+    // ---- Palette ----
     private val bg = Color.parseColor("#0B0B0B")
+    private val surface = Color.parseColor("#161616")
+    private val sunken = Color.parseColor("#0B0B0B")
+    private val hairline = Color.parseColor("#242424")
     private val fg = Color.parseColor("#EEEEEE")
     private val red = Color.parseColor("#D71921")
-    private val muted = Color.parseColor("#999999")
+    private val muted = Color.parseColor("#8E8E8E")
+    private val faint = Color.parseColor("#5E5E5E")
+    private val good = Color.parseColor("#7FD18B")
 
     private fun dp(v: Float) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -103,12 +137,15 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         val granted = Bar.canShow(this)
-        permissionRow.visibility = if (granted) View.GONE else View.VISIBLE
+        permissionCard.visibility = if (granted) View.GONE else View.VISIBLE
         showSwitch.isChecked = prefs.barEnabled && granted
         if (granted && prefs.barEnabled) Bar.start(this)
-        renderBarMode()
         Shiz.connectIfAllowed()
-        if (::shizukuRow.isInitialized) renderShizuku()
+        renderSystem()
+        // The wallpaper (and so its colours) may have changed while we were away.
+        barColours?.render()
+        dotColours?.render()
+        refreshPreview()
     }
 
     override fun onDestroy() {
@@ -117,104 +154,132 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    @Deprecated("Used below Android 13; newer versions use the back callback.")
+    override fun onBackPressed() {
+        if (onAppsPage) showMain() else super.onBackPressed()
+    }
+
     // ------------------------------------------------------------------ UI
 
     private fun buildUi(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-        }
+        val root = FrameLayout(this).apply { setBackgroundColor(bg) }
         root.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-            v.setPadding(dp(20f), bars.top + dp(16f), dp(20f), bars.bottom + dp(16f))
+            v.setPadding(dp(16f), bars.top + dp(8f), dp(16f), bars.bottom + dp(12f))
             insets
         }
-
-        header = buildHeader()
-        adapter = AppAdapter()
-        val list = RecyclerView(this).apply {
-            layoutManager = LinearLayoutManager(this@MainActivity)
-            adapter = this@MainActivity.adapter
-            itemAnimator = null
-        }
-        root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        root.addView(pill("DONE", filled = true) { save() }, lp(top = 10f, height = 44f))
+        mainPage = buildMainPage()
+        appsPage = buildAppsPage().apply { visibility = View.GONE }
+        root.addView(mainPage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(appsPage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         updateCounter()
         return root
     }
 
-    /** Everything above the app list; scrolls with the list. */
-    private fun buildHeader(): View {
-        val h = LinearLayout(this).apply {
+    // ------------------------------------------------------------ main page
+
+    private fun buildMainPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(0, dp(4f), 0, dp(6f))
+            setPadding(0, 0, 0, dp(16f))
         }
+        page.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(content)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        page.addView(primaryButton("DONE") { done() }, lp(top = 8f, height = 48f))
 
-        h.addView(text("CAMEO", 22f, fg, Fonts.dot).apply { letterSpacing = 0.12f })
-
-        permissionRow = pill("Allow \"Display over other apps\"", filled = false) {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-        }
-        h.addView(permissionRow, lp(top = 14f, height = 44f))
-
-        // Show bar on/off.
-        val showRow = row()
-        showRow.addView(text("Show bar", 15f, fg, Fonts.sans), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        showSwitch = Switch(this).apply {
-            thumbTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Color.WHITE, Color.parseColor("#888888"))
-            )
-            trackTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(red, Color.parseColor("#333333"))
-            )
-            setOnCheckedChangeListener { _, on ->
-                val granted = Bar.canShow(this@MainActivity)
-                if (on == (prefs.barEnabled && granted)) return@setOnCheckedChangeListener
-                prefs.barEnabled = on
-                if (on) {
-                    if (granted) Bar.start(this@MainActivity) else permissionRow.performClick()
-                } else {
-                    Bar.stop(this@MainActivity)
-                }
+        // Title and the master switch.
+        val top = row().apply { setPadding(dp(4f), dp(8f), 0, dp(4f)) }
+        top.addView(text("CAMEO", 26f, fg, Fonts.dot).apply { letterSpacing = 0.14f },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(text("Show bar", 14f, muted, Fonts.sans), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10f) })
+        showSwitch = switch { on ->
+            val granted = Bar.canShow(this)
+            if (on == (prefs.barEnabled && granted)) return@switch
+            prefs.barEnabled = on
+            if (on) {
+                if (granted) Bar.start(this) else openOverlaySettings()
+            } else {
+                Bar.stop(this)
             }
         }
-        showRow.addView(showSwitch)
-        h.addView(showRow, lp(top = 10f))
+        top.addView(showSwitch)
+        content.addView(top)
 
-        // Bar mode: accessibility overlay (no notifications) or the old overlay + foreground service.
-        h.addView(section("BAR MODE"), lp(top = 18f))
-        barModeStatus = text("", 13f, muted, Fonts.sans)
-        h.addView(barModeStatus, lp(top = 6f))
-        barModeRow = row()
-        addChip(barModeRow, chip("Accessibility settings", false) {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
-        // Fallback mode only: the overlay posts Cameo's own notification and Android's
-        // "displaying over other apps" one. Switching on the accessibility service removes both.
-        hideNote = chip("Remove notifications", false) { removeNotifications() }
-        addChip(barModeRow, hideNote)
-        h.addView(barModeRow, lp(top = 10f))
-        renderBarMode()
+        // Only without the overlay permission.
+        permissionCard = card().apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22f).toFloat()
+                setColor(surface)
+                setStroke(dp(1f), red)
+            }
+            addView(item(
+                "Let Cameo draw over apps",
+                "Needed to show the bar. Or turn on Cameo under Accessibility.",
+                smallButton("Allow") { openOverlaySettings() },
+            ))
+        }
+        content.addView(permissionCard, lp(top = 12f))
 
-        // Bar colour.
-        h.addView(section("BAR COLOUR"), lp(top = 18f))
-        swatchRow = row()
-        h.addView(swatchRow, lp(top = 10f))
-        renderSwatches()
+        content.addView(buildPreview(), lp(top = 14f, height = 216f))
 
-        val opacityRow = row()
-        opacityRow.addView(text("Opacity", 13f, muted, Fonts.sans), LinearLayout.LayoutParams(dp(64f), ViewGroup.LayoutParams.WRAP_CONTENT))
-        val opacityValue = text("", 13f, fg, Fonts.dot)
+        // ---- Bar ----
+        content.addView(sectionTitle("BAR"))
+        val barCard = card()
+        shapeControl = Segmented(
+            options = {
+                listOf(
+                    Prefs.SHAPE_CLASSIC to "Classic",
+                    Prefs.SHAPE_MENISCUS to "Meniscus",
+                    Prefs.SHAPE_CAPSULE to "Capsule",
+                )
+            },
+            selected = { prefs.barShape },
+            pick = { prefs.barShape = it; applyToBar() },
+        )
+        barCard.addView(block("Shape", null, shapeControl.view))
+
+        barCard.addView(divider())
+        val barValue = valueText()
+        barColours = ColourPicker(
+            presets = listOf(
+                Prefs.BAR_BLACK to "Black",
+                Prefs.BAR_GRAPHITE to "Graphite",
+                Prefs.BAR_WHITE to "White",
+                Prefs.BAR_RED to "Red",
+                Prefs.BAR_WALLPAPER to "Wallpaper",
+            ),
+            preset = { prefs.barColorPreset },
+            setPreset = { key ->
+                prefs.barColorPreset = key
+                // Graphite is Nothing's solid folder colour; start it fully opaque.
+                if (key == Prefs.BAR_GRAPHITE) {
+                    prefs.barOpacity = 1f
+                    opacitySeek?.progress = 60
+                }
+            },
+            tone = { prefs.wallpaperTone },
+            setTone = { prefs.wallpaperTone = it },
+            fallbackTone = BarStyle.TONE_PRIMARY,
+            what = "bar",
+            value = barValue,
+        )
+        barCard.addView(block("Colour", barValue, barColours!!.view))
+
+        barCard.addView(divider())
+        val opacityValue = valueText()
         val seek = SeekBar(this).also { opacitySeek = it }.apply {
             max = 60
             progress = ((prefs.barOpacity - 0.4f) * 100).roundToInt()
             progressTintList = ColorStateList.valueOf(red)
             thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#333333"))
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#3A3A3A"))
+            setPadding(dp(10f), 0, dp(10f), 0)
+            contentDescription = "Bar opacity"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                     opacityValue.text = "${40 + p}%"
@@ -225,46 +290,327 @@ class MainActivity : Activity() {
             })
         }
         opacityValue.text = "${40 + seek.progress}%"
-        opacityRow.addView(seek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        opacityRow.addView(opacityValue, LinearLayout.LayoutParams(dp(44f), ViewGroup.LayoutParams.WRAP_CONTENT))
-        h.addView(opacityRow, lp(top = 8f))
+        barCard.addView(block("Opacity", opacityValue, seek, gap = 6f))
 
-        // Icons.
-        h.addView(section("ICONS"), lp(top = 18f))
-        iconChips = row()
-        h.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(iconChips)
-        }, lp(top = 10f))
-        renderIconChips()
+        barCard.addView(divider())
+        outlineSwitch = switch { on -> prefs.barOutline = on; applyToBar() }.apply { isChecked = prefs.barOutline }
+        barCard.addView(item("Outline", "A thin light edge around the bar", outlineSwitch))
 
-        // Open apps as.
-        h.addView(section("OPEN APPS AS"), lp(top = 18f))
-        openChips = row()
-        h.addView(openChips, lp(top = 10f))
-        renderOpenChips()
+        barCard.addView(divider())
+        val dotValue = valueText()
+        dotColours = ColourPicker(
+            presets = listOf(
+                Prefs.BAR_RED to "Red",
+                Prefs.BAR_WHITE to "White",
+                Prefs.BAR_BLACK to "Black",
+                Prefs.BAR_GRAPHITE to "Graphite",
+                Prefs.BAR_WALLPAPER to "Wallpaper",
+            ),
+            preset = { prefs.dotColorPreset },
+            setPreset = { prefs.dotColorPreset = it },
+            tone = { prefs.dotWallpaperTone },
+            setTone = { prefs.dotWallpaperTone = it },
+            fallbackTone = BarStyle.TONE_ACCENT,
+            what = "dot",
+            value = dotValue,
+        )
+        barCard.addView(block("Dot", dotValue, dotColours!!.view))
+        content.addView(barCard, lp(top = 8f))
 
-        h.addView(section("LONG PRESS"), lp(top = 18f))
-        longPressChips = row()
-        h.addView(longPressChips, lp(top = 10f))
-        renderLongPressChips()
+        // ---- Apps ----
+        content.addView(sectionTitle("APPS"))
+        val appsCard = card()
+        val appsTop = row().apply {
+            setPadding(0, dp(14f), 0, dp(14f))
+            background = ripple()
+            isClickable = true
+            contentDescription = "Choose and order apps"
+            setOnClickListener { showApps() }
+        }
+        val appsText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val appsTitle = row()
+        appsTitle.addView(text("In your bar", 16f, fg, Fonts.sans))
+        appsCount = text("", 13f, muted, Fonts.sans)
+        appsTitle.addView(appsCount, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8f) })
+        appsText.addView(appsTitle)
+        appsStrip = row()
+        appsText.addView(appsStrip, lp(top = 10f))
+        appsTop.addView(appsText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        appsTop.addView(chevron())
+        appsCard.addView(appsTop)
+        appsCard.addView(divider())
+        iconControl = Segmented(
+            options = {
+                val list = mutableListOf(Prefs.ICONS_THEMED to "Nothing themed", Prefs.ICONS_ORIGINAL to "Original")
+                IconPacks.installed(this).forEach { list.add(Prefs.ICONS_PACK_PREFIX + it.packageName to it.label) }
+                list
+            },
+            selected = { prefs.iconStyle },
+            pick = {
+                prefs.iconStyle = it
+                adapter.notifyItemRangeChanged(1, shown.size)
+                renderAppsStrip()
+                renderOrder()
+                applyToBar()
+            },
+        )
+        appsCard.addView(block("Icons", null, iconControl.view))
+        content.addView(appsCard, lp(top = 8f))
 
-        // Shizuku (optional).
-        h.addView(section("SHIZUKU"), lp(top = 18f))
-        shizukuStatus = text("", 13f, muted, Fonts.sans)
-        h.addView(shizukuStatus, lp(top = 6f))
-        shizukuRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        h.addView(shizukuRow, lp(top = 10f))
-        renderShizuku()
+        // ---- Behaviour ----
+        content.addView(sectionTitle("BEHAVIOUR"))
+        val behaviourCard = card()
+        openControl = Segmented(
+            options = { listOf("popup" to "Pop-up window", "full" to "Full screen") },
+            selected = { if (prefs.openAsPopUp) "popup" else "full" },
+            pick = { prefs.openAsPopUp = it == "popup"; longPressControl.render() },
+        )
+        behaviourCard.addView(block("Tap an app to open it as", null, openControl.view))
+        behaviourCard.addView(divider())
+        longPressControl = Segmented(
+            options = {
+                listOf("close" to "Close it", "other" to if (prefs.openAsPopUp) "Open full screen" else "Open as pop-up")
+            },
+            selected = { if (prefs.longPressOpensOtherWay) "other" else "close" },
+            pick = { prefs.longPressOpensOtherWay = it == "other" },
+        )
+        behaviourCard.addView(block("Long press an app to", null, longPressControl.view))
+        content.addView(behaviourCard, lp(top = 8f))
 
-        // Bar order.
-        h.addView(section("BAR ORDER"), lp(top = 22f))
-        h.addView(text("Drag \u2261 to rearrange, or use the arrows. Swipe an app left to remove it. The top of the list is the top of the bar.", 12f, muted, Fonts.sans), lp(top = 6f))
+        // ---- System ----
+        content.addView(sectionTitle("SYSTEM"))
+        systemCard = card()
+        content.addView(systemCard, lp(top = 8f))
+        renderSystem()
+
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (_: Exception) { null }
+        content.addView(text("Cameo ${version.orEmpty()}", 12f, faint, Fonts.sans).apply {
+            gravity = Gravity.CENTER
+        }, lp(top = 24f))
+
+        refreshPreview()
+        return page
+    }
+
+    // ---- Live preview: the real bar, closed on the left edge and open on the right ----
+
+    /** The open bar is shown smaller than life so several icons fit; the closed pill at full size. */
+    private val previewScale = 0.7f
+
+    private fun buildPreview(): View {
+        previewBox = FrameLayout(this).apply {
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(22f).toFloat())
+                }
+            }
+            clipToOutline = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "Preview of the bar"
+        }
+        val boxH = dp(216f)
+        val viewH = (boxH / previewScale).roundToInt()
+        val inset = dp(14f) / previewScale
+
+        previewOpen = BarView(android.view.ContextThemeWrapper(this, R.style.Theme_Cameo)).apply {
+            onLeft = false
+            progress = 1f
+            expandedTop = inset
+            collapsedTop = inset
+            maxExpandedH = viewH - 2 * inset
+            pivotX = dp(110f).toFloat()
+            pivotY = 0f
+            scaleX = previewScale
+            scaleY = previewScale
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        previewBox.addView(previewOpen, FrameLayout.LayoutParams(dp(110f), viewH, Gravity.END or Gravity.TOP))
+
+        previewClosed = BarView(android.view.ContextThemeWrapper(this, R.style.Theme_Cameo)).apply {
+            onLeft = true
+            progress = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        previewBox.addView(previewClosed, FrameLayout.LayoutParams(dp(40f), boxH, Gravity.START or Gravity.TOP))
+
+        // Labels for the two states, in the empty middle.
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        labels.addView(text("LIVE PREVIEW", 11f, Color.parseColor("#B3FFFFFF"), Fonts.dot).apply {
+            letterSpacing = 0.14f
+            gravity = Gravity.CENTER
+        })
+        labels.addView(text("Closed on the left, open on the right", 12f, Color.parseColor("#99FFFFFF"), Fonts.sans).apply {
+            gravity = Gravity.CENTER
+        }, lp(top = 4f))
+        previewBox.addView(labels, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+            leftMargin = dp(40f); rightMargin = dp(80f)
+        })
+        return previewBox
+    }
+
+    /** Redraw the preview with the current shape, colours and apps. */
+    private fun refreshPreview() {
+        if (!::previewBox.isInitialized) return
+        previewBox.background = wallpaperBackdrop()
+        val style = BarStyle.from(this, prefs)
+        for (v in listOf(previewOpen, previewClosed)) {
+            v.shape = prefs.barShape
+            v.style = style
+        }
+        previewClosed.collapsedTop = (dp(216f) - previewClosed.collapsedH) / 2f
+        val apps = selected.toList()
+        val iconStyle = prefs.iconStyle
+        val size = dp(BarView.ICON)
+        io.execute {
+            val bmps = apps.map { Apps.roundIcon(this, it, size, iconStyle) }
+            runOnUiThread { previewOpen.apps = bmps }
+        }
+    }
+
+    /**
+     * Stands in for the wallpaper (Android doesn't let apps read it): a gradient of the colours
+     * the wallpaper reports, darkened a little so the bar reads against it as it does at home.
+     */
+    private fun wallpaperBackdrop(): GradientDrawable {
+        val wc = try {
+            WallpaperManager.getInstance(this).getWallpaperColors(WallpaperManager.FLAG_SYSTEM)
+        } catch (_: Exception) { null }
+        val a = wc?.primaryColor?.toArgb() ?: Color.parseColor("#2A3A40")
+        val b = wc?.secondaryColor?.toArgb() ?: a
+        val c = wc?.tertiaryColor?.toArgb() ?: b
+        fun shade(x: Int, f: Float) = Color.rgb(
+            (Color.red(x) * f).roundToInt(), (Color.green(x) * f).roundToInt(), (Color.blue(x) * f).roundToInt())
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(shade(a, 0.85f), shade(b, 0.7f), shade(c, 0.55f)),
+        ).apply { cornerRadius = dp(22f).toFloat() }
+    }
+
+    // ---- Apps summary on the main page ----
+
+    private fun renderAppsStrip() {
+        if (!::appsStrip.isInitialized) return
+        appsCount.text = "${selected.size} of ${Prefs.MAX_APPS}"
+        appsStrip.removeAllViews()
+        if (selected.isEmpty()) {
+            appsStrip.addView(text("No apps yet. Tap to add some.", 13f, muted, Fonts.sans))
+            return
+        }
+        val style = prefs.iconStyle
+        val size = dp(24f)
+        selected.forEachIndexed { i, c ->
+            val icon = ImageView(this)
+            appsStrip.addView(icon, LinearLayout.LayoutParams(size, size).apply { if (i > 0) leftMargin = dp(5f) })
+            io.execute {
+                val bmp = Apps.roundIcon(this, c, size, style)
+                runOnUiThread { icon.setImageBitmap(bmp) }
+            }
+        }
+    }
+
+    // ---- System: accessibility overlay and Shizuku ----
+
+    private fun renderSystem() {
+        if (!::systemCard.isInitialized) return
+        systemCard.removeAllViews()
+
+        val a11y = Bar.accessibilityEnabled(this)
+        systemCard.addView(
+            if (a11y) item("Accessibility overlay", "The bar shows without notifications.", status("On", good))
+            else stackedItem(
+                "Accessibility overlay",
+                "Off. The bar uses an overlay instead, which shows a notification.",
+                smallButton("Remove notifications") { removeNotifications() },
+            )
+        )
+
+        systemCard.addView(divider())
+        val state = Shiz.state(this)
+        val (sub, right) = when (state) {
+            Shiz.State.NOT_INSTALLED ->
+                "Optional. Lets Cameo switch pop-ups without Nothing's bubbles." to status("Not installed", muted)
+            Shiz.State.NOT_RUNNING ->
+                "Not running. Start it in the Shizuku app." to smallButton("Open") {
+                    packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")?.let { startActivity(it) }
+                }
+            Shiz.State.NEEDS_PERMISSION ->
+                "Running. Allow Cameo to use it." to smallButton("Allow") { Shiz.requestPermission() }
+            Shiz.State.CONNECTING -> "Connecting…" to status("Connecting", muted)
+            Shiz.State.CONNECTED ->
+                "Pop-ups switch cleanly and open without a wallpaper jump. ✕ closes an app, − opens it full screen." to
+                    status("Connected", good)
+        }
+        systemCard.addView(item("Shizuku", sub, right))
+    }
+
+    // ------------------------------------------------------------ apps page
+
+    private fun buildAppsPage(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            isClickable = true // don't let touches reach the main page underneath
+        }
+        appsHeader = buildAppsHeader()
+        adapter = AppAdapter()
+        page.addView(RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = this@MainActivity.adapter
+            itemAnimator = null
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        page.addView(primaryButton("DONE") { showMain() }, lp(top = 8f, height = 48f))
+        return page
+    }
+
+    /** Everything above the app list; scrolls with the list. */
+    private fun buildAppsHeader(): View {
+        val h = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(0, 0, 0, dp(6f))
+        }
+
+        val top = row().apply { setPadding(0, dp(4f), dp(4f), dp(4f)) }
+        top.addView(text("‹", 30f, fg, Fonts.sans).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Back"
+            background = ripple(round = true)
+            setOnClickListener { showMain() }
+        }, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+        top.addView(text("APPS", 26f, fg, Fonts.dot).apply { letterSpacing = 0.14f },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4f) })
+        counter = text("", 15f, red, Fonts.dot).apply { letterSpacing = 0.08f }
+        top.addView(counter)
+        h.addView(top)
+
+        val segRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(4f), 0, dp(4f), 0)
+        }
+        segments = (0 until Prefs.MAX_APPS).map { i ->
+            View(this).also { v ->
+                segRow.addView(v, LinearLayout.LayoutParams(0, dp(4f), 1f).apply { if (i > 0) leftMargin = dp(5f) })
+            }
+        }
+        h.addView(segRow, lp(top = 10f))
+
+        h.addView(sectionTitle("IN YOUR BAR"))
+        h.addView(text("Drag ≡ or use the arrows to reorder. Swipe left to remove. The top of the list is the top of the bar.",
+            13f, muted, Fonts.sans).apply { setPadding(dp(4f), 0, dp(4f), 0) }, lp(top = 2f))
         orderList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        h.addView(orderList, lp(top = 8f))
+        h.addView(orderList, lp(top = 4f))
         undoRow = row().apply {
             setPadding(dp(16f), 0, dp(6f), 0)
-            background = GradientDrawable().apply { cornerRadius = dp(14f).toFloat(); setColor(Color.parseColor("#222222")) }
+            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(Color.parseColor("#242424")) }
             visibility = View.GONE
         }
         undoText = text("", 14f, fg, Fonts.sans).apply { isSingleLine = true }
@@ -277,34 +623,18 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         h.addView(undoRow, lp(top = 8f, height = 46f))
 
-        // Apps.
-        h.addView(section("APPS"), lp(top = 22f))
-        val sub = row()
-        sub.addView(text("Pick any installed app, up to ten.", 12f, muted, Fonts.sans), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        counter = text("", 13f, red, Fonts.dot)
-        sub.addView(counter)
-        h.addView(sub, lp(top = 6f))
-
-        val segRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        segments = (0 until Prefs.MAX_APPS).map { i ->
-            View(this).also { v ->
-                segRow.addView(v, LinearLayout.LayoutParams(0, dp(5f), 1f).apply { if (i > 0) leftMargin = dp(6f) })
-            }
-        }
-        h.addView(segRow, lp(top = 12f))
-
+        h.addView(sectionTitle("ADD APPS"))
         val search = EditText(this).apply {
             hint = "Search apps"
-            setHintTextColor(Color.parseColor("#666666"))
+            setHintTextColor(faint)
             setTextColor(fg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Fonts.sans
             isSingleLine = true
             setPadding(dp(18f), 0, dp(18f), 0)
             background = GradientDrawable().apply {
-                cornerRadius = dp(22f).toFloat()
-                setColor(Color.parseColor("#151515"))
-                setStroke(dp(1f), Color.parseColor("#333333"))
+                cornerRadius = dp(16f).toFloat()
+                setColor(surface)
             }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -312,16 +642,57 @@ class MainActivity : Activity() {
                 override fun afterTextChanged(s: Editable?) = filter(s?.toString().orEmpty())
             })
         }
-        h.addView(search, lp(top = 14f, height = 44f))
+        h.addView(search, lp(top = 8f, height = 48f))
         return h
     }
+
+    private fun showApps() {
+        if (onAppsPage) return
+        onAppsPage = true
+        renderOrder()
+        appsPage.visibility = View.VISIBLE
+        appsPage.alpha = 0f
+        appsPage.translationX = dp(40f).toFloat()
+        appsPage.animate().alpha(1f).translationX(0f).setDuration(200)
+            .setInterpolator(DecelerateInterpolator(2f)).withEndAction { mainPage.visibility = View.INVISIBLE }.start()
+        registerBack()
+    }
+
+    private fun showMain() {
+        if (!onAppsPage) return
+        onAppsPage = false
+        currentFocus?.let {
+            it.clearFocus()
+            getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                ?.hideSoftInputFromWindow(it.windowToken, 0)
+        }
+        mainPage.visibility = View.VISIBLE
+        appsPage.animate().alpha(0f).translationX(dp(40f).toFloat()).setDuration(160)
+            .withEndAction { appsPage.visibility = View.GONE }.start()
+        unregisterBack()
+        renderAppsStrip()
+        refreshPreview()
+    }
+
+    private fun registerBack() {
+        if (Build.VERSION.SDK_INT < 33 || backCallback != null) return
+        val cb = android.window.OnBackInvokedCallback { showMain() }
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+        backCallback = cb
+    }
+
+    private fun unregisterBack() {
+        if (Build.VERSION.SDK_INT < 33) return
+        (backCallback as? android.window.OnBackInvokedCallback)?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+        backCallback = null
+    }
+
+    // ------------------------------------------------------------ building blocks
 
     private fun row() = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
     }
-
-    private fun section(title: String) = text(title, 13f, muted, Fonts.dot).apply { letterSpacing = 0.12f }
 
     private fun text(s: String, sp: Float, color: Int, tf: Typeface) = TextView(this).apply {
         text = s
@@ -335,58 +706,256 @@ class MainActivity : Activity() {
         height?.let { dp(it) } ?: ViewGroup.LayoutParams.WRAP_CONTENT
     ).apply { topMargin = dp(top) }
 
-    private fun pill(label: String, filled: Boolean, onClick: () -> Unit): TextView {
-        val shape = GradientDrawable().apply {
-            cornerRadius = dp(22f).toFloat()
-            if (filled) setColor(Color.parseColor("#F3F3F3"))
-            else { setColor(Color.TRANSPARENT); setStroke(dp(1f), red) }
-        }
-        return TextView(this).apply {
-            text = label
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (filled) 16f else 14f)
-            typeface = if (filled) Fonts.dot else Fonts.sans
-            letterSpacing = if (filled) 0.12f else 0f
-            setTextColor(if (filled) Color.parseColor("#111111") else fg)
-            background = RippleDrawable(ColorStateList.valueOf(Color.parseColor("#33888888")), shape, null)
-            isClickable = true
-            setOnClickListener { onClick() }
-        }
+    /** Small dot-matrix label above a card. */
+    private fun sectionTitle(title: String) = text(title, 12f, muted, Fonts.dot).apply {
+        letterSpacing = 0.16f
+        setPadding(dp(6f), dp(26f), 0, dp(2f))
     }
 
-    /** Small rounded choice chip. */
-    private fun chip(label: String, on: Boolean, onClick: () -> Unit) = TextView(this).apply {
-        text = label
+    private fun card() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16f), dp(2f), dp(16f), dp(2f))
+        background = GradientDrawable().apply { cornerRadius = dp(22f).toFloat(); setColor(surface) }
+    }
+
+    private fun divider() = View(this).apply {
+        setBackgroundColor(hairline)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(0.5f)))
+    }
+
+    private fun valueText() = text("", 14f, muted, Fonts.sans)
+
+    /** Like [item], but with a wide button under the explanation instead of beside it. */
+    private fun stackedItem(title: String, sub: String, button: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(14f), 0, dp(16f))
+        addView(text(title, 16f, fg, Fonts.sans))
+        addView(text(sub, 13f, muted, Fonts.sans), lp(top = 3f))
+        addView(button, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(12f)
+        })
+    }
+
+    /** A row: title (and a line of explanation) on the left, a control or status on the right. */
+    private fun item(title: String, sub: String?, right: View?) = row().apply {
+        setPadding(0, dp(14f), 0, dp(14f))
+        val texts = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(text(title, 16f, fg, Fonts.sans))
+        if (sub != null) texts.addView(text(sub, 13f, muted, Fonts.sans), lp(top = 3f))
+        addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(12f) })
+        if (right != null) addView(right)
+    }
+
+    /** A titled block: title and current value on one line, the control full width under it. */
+    private fun block(title: String, value: TextView?, control: View, gap: Float = 12f) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(14f), 0, dp(16f))
+        val head = row()
+        head.addView(text(title, 16f, fg, Fonts.sans), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (value != null) head.addView(value)
+        addView(head)
+        addView(control, lp(top = gap))
+    }
+
+    private fun switch(onChange: (Boolean) -> Unit) = Switch(this).apply {
+        thumbTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(Color.WHITE, Color.parseColor("#9A9A9A"))
+        )
+        trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(red, Color.parseColor("#3A3A3A"))
+        )
+        setOnCheckedChangeListener { _, on -> onChange(on) }
+    }
+
+    private fun status(label: String, color: Int) = row().apply {
+        addView(View(this@MainActivity).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+        }, LinearLayout.LayoutParams(dp(7f), dp(7f)).apply { rightMargin = dp(7f) })
+        addView(text(label, 14f, color, Fonts.sans))
+    }
+
+    private fun smallButton(label: String, onClick: () -> Unit) = text(label, 14f, fg, Fonts.sans).apply {
         gravity = Gravity.CENTER
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        typeface = Fonts.sans
-        setTextColor(if (on) Color.parseColor("#111111") else fg)
         setPadding(dp(14f), 0, dp(14f), 0)
-        background = GradientDrawable().apply {
-            cornerRadius = dp(16f).toFloat()
-            if (on) setColor(Color.parseColor("#F3F3F3"))
-            else { setColor(Color.parseColor("#151515")); setStroke(dp(1f), Color.parseColor("#333333")) }
-        }
+        minHeight = dp(36f)
+        isSingleLine = true
+        background = RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor("#33FFFFFF")),
+            GradientDrawable().apply { cornerRadius = dp(18f).toFloat(); setColor(Color.parseColor("#262626")) },
+            null,
+        )
         setOnClickListener { onClick() }
     }
 
-    private fun addChip(parent: LinearLayout, v: View) {
-        val vertical = parent.orientation == LinearLayout.VERTICAL
-        (v as? TextView)?.apply { isSingleLine = true; maxLines = 1 }
-        parent.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34f)).apply {
-            if (parent.childCount > 0) { if (vertical) topMargin = dp(8f) else leftMargin = dp(8f) }
-        })
+    private fun primaryButton(label: String, onClick: () -> Unit) = text(label, 16f, Color.parseColor("#111111"), Fonts.dot).apply {
+        gravity = Gravity.CENTER
+        letterSpacing = 0.14f
+        background = RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor("#33000000")),
+            GradientDrawable().apply { cornerRadius = dp(24f).toFloat(); setColor(Color.parseColor("#F2F2F2")) },
+            null,
+        )
+        isClickable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun chevron() = text("›", 24f, faint, Fonts.sans).apply { setPadding(dp(8f), 0, 0, dp(2f)) }
+
+    private fun ripple(round: Boolean = false) = RippleDrawable(
+        ColorStateList.valueOf(Color.parseColor("#1FFFFFFF")),
+        null,
+        GradientDrawable().apply {
+            if (round) shape = GradientDrawable.OVAL else cornerRadius = dp(14f).toFloat()
+            setColor(Color.WHITE)
+        },
+    )
+
+    /**
+     * A segmented control: a sunken track with one lit segment. Scrolls sideways when the options
+     * don't fit (e.g. with several icon packs installed).
+     */
+    private inner class Segmented(
+        private val options: () -> List<Pair<String, String>>,
+        private val selected: () -> String,
+        private val pick: (String) -> Unit,
+    ) {
+        private val track = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
+            background = GradientDrawable().apply { cornerRadius = dp(15f).toFloat(); setColor(sunken) }
+        }
+        private val scroller = HorizontalScrollView(this@MainActivity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
+            addView(track, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        val view: View get() = scroller
+
+        init { render() }
+
+        fun render() {
+            track.removeAllViews()
+            val opts = options()
+            val fit = opts.size <= 3
+            opts.forEach { (key, label) ->
+                val on = key == selected()
+                track.addView(text(label, 14f, if (on) Color.parseColor("#111111") else Color.parseColor("#C8C8C8"), Fonts.sans).apply {
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    setPadding(dp(14f), 0, dp(14f), 0)
+                    isSelected = on
+                    contentDescription = label + if (on) ", selected" else ""
+                    background = if (on) GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(Color.parseColor("#EEEEEE")) }
+                    else RippleDrawable(ColorStateList.valueOf(Color.parseColor("#1FFFFFFF")), null,
+                        GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(Color.WHITE) })
+                    setOnClickListener {
+                        if (key != selected()) { pick(key); render() }
+                    }
+                }, if (fit) LinearLayout.LayoutParams(0, dp(38f), 1f)
+                else LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)))
+            }
+        }
+    }
+
+    /**
+     * Colour presets and, while Wallpaper is chosen, every colour the wallpaper offers. The chosen
+     * colour's name shows in [value]. Used for the bar colour and the dot colour.
+     */
+    private inner class ColourPicker(
+        private val presets: List<Pair<String, String>>,
+        private val preset: () -> String,
+        private val setPreset: (String) -> Unit,
+        private val tone: () -> String,
+        private val setTone: (String) -> Unit,
+        /** Used when the chosen wallpaper colour isn't on this wallpaper. */
+        private val fallbackTone: String,
+        /** "bar" or "dot", for accessibility labels. */
+        private val what: String,
+        private val value: TextView,
+    ) {
+        private val swatchRow = row()
+        private val toneRow = row()
+        private val toneBox = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
+            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(sunken) }
+            addView(text("From your wallpaper", 13f, muted, Fonts.sans))
+            addView(HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(toneRow)
+            }, lp(top = 10f))
+        }
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(swatchRow)
+            addView(toneBox, lp(top = 12f))
+        }
+
+        init { render() }
+
+        fun render() {
+            val current = preset()
+            swatchRow.removeAllViews()
+            presets.forEach { (key, name) ->
+                val on = key == current
+                val color = BarStyle.baseColor(this@MainActivity, key, tone())
+                swatchRow.addView(FrameLayout(this@MainActivity).apply {
+                    contentDescription = "$name $what colour" + if (on) ", selected" else ""
+                    background = ripple(round = true)
+                    setOnClickListener {
+                        setPreset(key)
+                        render()
+                        applyToBar()
+                    }
+                    addView(Swatch(this@MainActivity, color, on), FrameLayout.LayoutParams(dp(44f), dp(44f), Gravity.CENTER))
+                }, LinearLayout.LayoutParams(0, dp(48f), 1f))
+            }
+
+            val onWallpaper = current == Prefs.BAR_WALLPAPER
+            val tones = if (onWallpaper) BarStyle.wallpaperTones(this@MainActivity, keep = tone()) else emptyList()
+            val chosen = tones.firstOrNull { it.key == tone() }
+            value.text = if (onWallpaper) "Wallpaper · ${(chosen ?: tones.firstOrNull { it.key == fallbackTone })?.label ?: "Main"}"
+            else presets.firstOrNull { it.first == current }?.second.orEmpty()
+
+            toneRow.removeAllViews()
+            toneBox.visibility = if (onWallpaper) View.VISIBLE else View.GONE
+            if (!onWallpaper) return
+            val chosenKey = chosen?.key ?: fallbackTone
+            tones.forEach { t ->
+                val on = t.key == chosenKey
+                toneRow.addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    contentDescription = "${t.label} wallpaper $what colour" + if (on) ", selected" else ""
+                    setOnClickListener {
+                        setTone(t.key)
+                        render()
+                        applyToBar()
+                    }
+                    addView(Swatch(this@MainActivity, t.color, on), LinearLayout.LayoutParams(dp(38f), dp(38f)))
+                    addView(text(t.label, 12f, if (on) fg else muted, Fonts.sans), LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4f) })
+                }, LinearLayout.LayoutParams(dp(60f), ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+        }
     }
 
     // ------------------------------------------------------------ bar order
 
-    private val orderRowH get() = dp(52f)
+    private val orderRowH get() = dp(58f)
 
     /** The chosen apps in bar order, with a drag handle and up/down buttons. */
     private fun renderOrder() {
+        if (!::orderList.isInitialized) return
         orderList.removeAllViews()
         if (selected.isEmpty()) {
-            orderList.addView(text("No apps yet. Pick some below.", 13f, muted, Fonts.sans))
+            orderList.addView(text("No apps yet. Pick some below.", 14f, muted, Fonts.sans).apply {
+                setPadding(dp(4f), dp(8f), 0, 0)
+            })
             return
         }
         selected.forEachIndexed { i, c ->
@@ -395,25 +964,25 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(4f), 0, dp(4f), 0)
-                background = GradientDrawable().apply { cornerRadius = dp(14f).toFloat(); setColor(Color.parseColor("#151515")) }
+                background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(surface) }
             }
-            val handle = text("\u2261", 22f, muted, Fonts.sans).apply {
+            val handle = text("≡", 22f, muted, Fonts.sans).apply {
                 gravity = Gravity.CENTER
                 contentDescription = "Drag to reorder"
             }
             rowV.addView(handle, LinearLayout.LayoutParams(dp(40f), ViewGroup.LayoutParams.MATCH_PARENT))
             val icon = ImageView(this)
-            rowV.addView(icon, LinearLayout.LayoutParams(dp(30f), dp(30f)))
+            rowV.addView(icon, LinearLayout.LayoutParams(dp(32f), dp(32f)))
             val style = prefs.iconStyle
             io.execute {
-                val bmp = Apps.roundIcon(this, c, dp(30f), style)
+                val bmp = Apps.roundIcon(this, c, dp(32f), style)
                 runOnUiThread { icon.setImageBitmap(bmp) }
             }
-            rowV.addView(text(entry?.label ?: c.packageName, 15f, fg, Fonts.sans).apply { isSingleLine = true },
+            rowV.addView(text(entry?.label ?: c.packageName, 16f, fg, Fonts.sans).apply { isSingleLine = true },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(12f) })
-            rowV.addView(arrow("\u25B2", "Move up", i > 0) { moveApp(i, i - 1) },
+            rowV.addView(arrow("▲", "Move up", i > 0) { moveApp(i, i - 1) },
                 LinearLayout.LayoutParams(dp(40f), ViewGroup.LayoutParams.MATCH_PARENT))
-            rowV.addView(arrow("\u25BC", "Move down", i < selected.size - 1) { moveApp(i, i + 1) },
+            rowV.addView(arrow("▼", "Move down", i < selected.size - 1) { moveApp(i, i + 1) },
                 LinearLayout.LayoutParams(dp(40f), ViewGroup.LayoutParams.MATCH_PARENT))
             // Behind the row: the red "remove" strip that a left swipe uncovers.
             val cell = FrameLayout(this)
@@ -421,7 +990,7 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.END
                 letterSpacing = 0.12f
                 setPadding(0, 0, dp(20f), 0)
-                background = GradientDrawable().apply { cornerRadius = dp(14f).toFloat(); setColor(red) }
+                background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(red) }
                 alpha = 0f
             }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             cell.addView(rowV, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -433,11 +1002,14 @@ class MainActivity : Activity() {
     }
 
     private fun arrow(glyph: String, desc: String, enabled: Boolean, onClick: () -> Unit) =
-        text(glyph, 16f, if (enabled) fg else Color.parseColor("#444444"), Fonts.sans).apply {
+        text(glyph, 14f, if (enabled) Color.parseColor("#BDBDBD") else Color.parseColor("#3A3A3A"), Fonts.sans).apply {
             gravity = Gravity.CENTER
             contentDescription = desc
             isEnabled = enabled
-            if (enabled) setOnClickListener { onClick() }
+            if (enabled) {
+                background = ripple(round = true)
+                setOnClickListener { onClick() }
+            }
         }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -569,6 +1141,7 @@ class MainActivity : Activity() {
         if (prefs.barEnabled) Bar.start(this)
         updateCounter()
         renderOrder()
+        renderAppsStrip()
         adapter.notifyItemRangeChanged(1, shown.size)
     }
 
@@ -581,105 +1154,13 @@ class MainActivity : Activity() {
             if (prefs.barEnabled) Bar.start(this)
         }
         renderOrder()
+        renderAppsStrip()
     }
 
-    private fun renderSwatches() {
-        swatchRow.removeAllViews()
-        val presets = listOf(
-            Prefs.BAR_BLACK to "Black",
-            Prefs.BAR_GRAPHITE to "Graphite",
-            Prefs.BAR_WHITE to "White",
-            Prefs.BAR_RED to "Red",
-            Prefs.BAR_WALLPAPER to "Wallpaper",
-        )
-        presets.forEach { (key, name) ->
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setOnClickListener {
-                    prefs.barColorPreset = key
-                    // Graphite is Nothing's solid folder colour; start it fully opaque.
-                    if (key == Prefs.BAR_GRAPHITE) {
-                        prefs.barOpacity = 1f
-                        opacitySeek?.progress = 60
-                    }
-                    renderSwatches()
-                    applyToBar()
-                }
-            }
-            col.addView(Swatch(this, BarStyle.baseColor(this, key), key == prefs.barColorPreset),
-                LinearLayout.LayoutParams(dp(34f), dp(34f)))
-            col.addView(text(name, 11f, if (key == prefs.barColorPreset) fg else muted, Fonts.sans), LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4f) })
-            swatchRow.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-    }
+    // ------------------------------------------------------------ system actions
 
-    private fun renderIconChips() {
-        iconChips.removeAllViews()
-        val options = mutableListOf(Prefs.ICONS_THEMED to "Nothing themed", Prefs.ICONS_ORIGINAL to "Original")
-        IconPacks.installed(this).forEach { options.add(Prefs.ICONS_PACK_PREFIX + it.packageName to it.label) }
-        options.forEach { (key, label) ->
-            addChip(iconChips, chip(label, prefs.iconStyle == key) {
-                prefs.iconStyle = key
-                renderIconChips()
-                adapter.notifyItemRangeChanged(1, shown.size)
-                applyToBar()
-            })
-        }
-    }
-
-    private fun renderOpenChips() {
-        openChips.removeAllViews()
-        addChip(openChips, chip("Pop-up window", prefs.openAsPopUp) {
-            prefs.openAsPopUp = true; renderOpenChips(); renderLongPressChips()
-        })
-        addChip(openChips, chip("Full screen", !prefs.openAsPopUp) {
-            prefs.openAsPopUp = false; renderOpenChips(); renderLongPressChips()
-        })
-    }
-
-    private fun renderLongPressChips() {
-        longPressChips.removeAllViews()
-        addChip(longPressChips, chip("Close app", !prefs.longPressOpensOtherWay) {
-            prefs.longPressOpensOtherWay = false; renderLongPressChips()
-        })
-        val other = if (prefs.openAsPopUp) "Open full screen" else "Open as pop-up"
-        addChip(longPressChips, chip(other, prefs.longPressOpensOtherWay) {
-            prefs.longPressOpensOtherWay = true; renderLongPressChips()
-        })
-    }
-
-    private fun renderShizuku() {
-        val state = Shiz.state(this)
-        shizukuStatus.text = when (state) {
-            Shiz.State.NOT_INSTALLED -> "Optional. Install Shizuku to switch pop-ups without Nothing bubbles."
-            Shiz.State.NOT_RUNNING -> "Shizuku isn't running. Open the Shizuku app and start it."
-            Shiz.State.NEEDS_PERMISSION -> "Shizuku is running. Allow Cameo to use it."
-            Shiz.State.CONNECTING -> "Connecting to Shizuku…"
-            Shiz.State.CONNECTED -> "Connected. Pop-ups switch cleanly, ✕ closes the app, − opens it full screen."
-        }
-        shizukuStatus.setTextColor(if (state == Shiz.State.CONNECTED) fg else muted)
-        shizukuRow.removeAllViews()
-        when (state) {
-            Shiz.State.NOT_RUNNING -> addChip(shizukuRow, chip("Open Shizuku", false) {
-                packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")?.let { startActivity(it) }
-            })
-            Shiz.State.NEEDS_PERMISSION -> addChip(shizukuRow, chip("Allow", false) { Shiz.requestPermission() })
-            Shiz.State.CONNECTED -> {
-                addChip(shizukuRow, chip("✕ closes · − full screen", prefs.noBubbles) {
-                    prefs.noBubbles = !prefs.noBubbles
-                    Shiz.setBubbleGuard(prefs.noBubbles)
-                    renderShizuku()
-                })
-                addChip(shizukuRow, chip("Smooth background", prefs.smoothBackground) {
-                    prefs.smoothBackground = !prefs.smoothBackground
-                    renderShizuku()
-                })
-            }
-            else -> Unit
-        }
-        shizukuRow.visibility = if (shizukuRow.childCount == 0) View.GONE else View.VISIBLE
+    private fun openOverlaySettings() {
+        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
     }
 
     /**
@@ -722,7 +1203,7 @@ class MainActivity : Activity() {
     private fun afterAccessibilityOn() {
         android.widget.Toast.makeText(this, "Notifications removed", android.widget.Toast.LENGTH_SHORT).show()
         // The service takes over the bar (and stops the overlay) as soon as it connects.
-        barModeStatus.postDelayed({ renderBarMode() }, 600)
+        systemCard.postDelayed({ renderSystem() }, 600)
     }
 
     private fun openAccessibilitySettings() {
@@ -730,32 +1211,21 @@ class MainActivity : Activity() {
         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
 
-    private fun renderBarMode() {
-        if (!::barModeStatus.isInitialized) return
-        val a11y = Bar.accessibilityEnabled(this)
-        barModeStatus.text = if (a11y) {
-            "Accessibility overlay: on. No notifications."
-        } else {
-            "Accessibility overlay: off. Using \"display over other apps\", which shows a notification. " +
-                "Turn on Cameo under Accessibility > Installed apps to drop it."
-        }
-        barModeStatus.setTextColor(if (a11y) fg else muted)
-        hideNote.visibility = if (a11y) View.GONE else View.VISIBLE
-    }
-
-    /** Push colour / icon changes to the bar on screen straight away. */
+    /** Push a change to the preview and to the bar on screen straight away. */
     private fun applyToBar() {
         if (prefs.barEnabled) Bar.start(this)
+        refreshPreview()
     }
 
     private fun updateCounter() {
-        counter.text = "${selected.size} / ${Prefs.MAX_APPS}"
+        counter.text = "${selected.size}/${Prefs.MAX_APPS}"
         segments.forEachIndexed { i, v ->
             v.background = GradientDrawable().apply {
-                cornerRadius = dp(3f).toFloat()
+                cornerRadius = dp(2f).toFloat()
                 setColor(if (i < selected.size) Color.parseColor("#E8E8E8") else Color.parseColor("#2A2A2A"))
             }
         }
+        renderAppsStrip()
     }
 
     // ----------------------------------------------------------------- data
@@ -786,12 +1256,16 @@ class MainActivity : Activity() {
     private fun toggle(c: ComponentName) {
         if (c in selected) selected.remove(c)
         else if (selected.size < Prefs.MAX_APPS) selected.add(c)
+        // Saved straight away, like every other change here.
+        prefs.apps = selected.toList()
+        if (prefs.barEnabled) Bar.start(this)
         updateCounter()
         renderOrder()
         adapter.notifyItemRangeChanged(1, shown.size)
     }
 
-    private fun save() {
+    /** Done: save, close settings and open the bar so you see the result. */
+    private fun done() {
         prefs.apps = selected.toList()
         if (prefs.barEnabled) Bar.start(this, expand = true)
         finish()
@@ -825,30 +1299,29 @@ class MainActivity : Activity() {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             if (viewType == 0) {
-                (header.parent as? ViewGroup)?.removeView(header)
-                return HeaderHolder(header)
+                (appsHeader.parent as? ViewGroup)?.removeView(appsHeader)
+                return HeaderHolder(appsHeader)
             }
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(50f)
-                setPadding(dp(8f), dp(6f), dp(12f), dp(6f))
-                val mask = GradientDrawable().apply { cornerRadius = dp(14f).toFloat(); setColor(Color.WHITE) }
-                background = RippleDrawable(ColorStateList.valueOf(Color.parseColor("#26FFFFFF")), null, mask)
+                minimumHeight = dp(56f)
+                setPadding(dp(8f), dp(6f), dp(14f), dp(6f))
+                background = ripple()
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             val icon = ImageView(this@MainActivity)
-            row.addView(icon, LinearLayout.LayoutParams(dp(32f), dp(32f)))
+            row.addView(icon, LinearLayout.LayoutParams(dp(36f), dp(36f)))
             val texts = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-            val label = text("", 15f, fg, Fonts.sans).apply { isSingleLine = true }
-            val detail = text("", 11f, muted, Fonts.sans).apply { isSingleLine = true }
+            val label = text("", 16f, fg, Fonts.sans).apply { isSingleLine = true }
+            val detail = text("", 12f, muted, Fonts.sans).apply { isSingleLine = true }
             texts.addView(label)
             texts.addView(detail)
             row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 leftMargin = dp(14f); rightMargin = dp(12f)
             })
             val toggle = ToggleDot(this@MainActivity)
-            row.addView(toggle, LinearLayout.LayoutParams(dp(18f), dp(18f)))
+            row.addView(toggle, LinearLayout.LayoutParams(dp(20f), dp(20f)))
             return AppHolder(row, icon, label, detail, toggle)
         }
 
@@ -868,13 +1341,14 @@ class MainActivity : Activity() {
             h.toggle.on = isOn
             h.row.alpha = if (!isOn && full) 0.4f else 1f
             h.row.isEnabled = isOn || !full
+            h.row.contentDescription = entry.label + if (isOn) ", in your bar" else ""
             h.row.setOnClickListener { toggle(entry.component) }
 
             val style = prefs.iconStyle
             val key = entry.component.flattenToString() + style
             h.bound = key
             h.icon.setImageDrawable(null)
-            val size = dp(32f)
+            val size = dp(36f)
             io.execute {
                 val bmp = Apps.roundIcon(this@MainActivity, entry.component, size, style)
                 runOnUiThread { if (h.bound == key) h.icon.setImageBitmap(bmp) }
@@ -882,7 +1356,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 14dp circle: solid red when chosen, thin grey ring when not. */
+    /** 16dp circle: solid red when chosen, thin grey ring when not. */
     private class ToggleDot(context: Context) : View(context) {
         var on = false
             set(value) { field = value; invalidate() }
@@ -890,7 +1364,7 @@ class MainActivity : Activity() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         override fun onDraw(canvas: Canvas) {
-            val r = 7f * d
+            val r = 8f * d
             val cx = width / 2f
             val cy = height / 2f
             if (on) {
@@ -906,7 +1380,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Colour swatch: filled circle with a ring when selected. */
+    /** Colour swatch: a filled circle, ringed in red when selected. */
     private class Swatch(context: Context, private val color: Int, private val selected: Boolean) : View(context) {
         private val d = context.resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -921,13 +1395,14 @@ class MainActivity : Activity() {
                 paint.color = Color.parseColor("#D71921")
                 canvas.drawCircle(cx, cy, r - d, paint)
             }
+            val inner = r - 6f * d
             paint.style = Paint.Style.FILL
             paint.color = color or 0xFF000000.toInt()
-            canvas.drawCircle(cx, cy, r - 5f * d, paint)
+            canvas.drawCircle(cx, cy, inner, paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 1f * d
             paint.color = Color.parseColor("#33FFFFFF")
-            canvas.drawCircle(cx, cy, r - 5f * d, paint)
+            canvas.drawCircle(cx, cy, inner, paint)
         }
     }
 }

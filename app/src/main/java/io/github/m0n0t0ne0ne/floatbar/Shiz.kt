@@ -45,7 +45,9 @@ object Shiz {
             appContext?.let { ctx ->
                 val prefs = Prefs(ctx)
                 runCatching { service?.setManagedPackages(prefs.apps.joinToString(",") { it.packageName }) }
-                if (prefs.noBubbles) runCatching { service?.setBubbleGuard(true) }
+                // Always on with Shizuku: the pop-up's ✕ closes the app and − opens it full screen,
+                // instead of Nothing turning it into a floating bubble.
+                runCatching { service?.setBubbleGuard(true) }
             }
             notifyChanged()
         }
@@ -102,10 +104,6 @@ object Shiz {
 
     fun setManagedPackages(pkgs: List<String>) {
         runCatching { service?.setManagedPackages(pkgs.joinToString(",")) }
-    }
-
-    fun setBubbleGuard(on: Boolean) {
-        runCatching { service?.setBubbleGuard(on) }
     }
 
     /** Grant Cameo WRITE_SECURE_SETTINGS through the shell service. Call off the main thread. */

@@ -17,8 +17,9 @@ android {
         applicationId = "io.github.m0n0t0ne0ne.floatbar"
         minSdk = 31
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.8.3"
+        versionCode = 22
+        versionName = "0.9.0"
+        manifestPlaceholders["appLabel"] = "Cameo"
     }
     signingConfigs {
         if (releaseKeyProps.exists()) {
@@ -31,6 +32,13 @@ android {
         }
     }
     buildTypes {
+        // Debug builds install as a separate "Cameo Test" app beside the release one, so trying a
+        // change never touches the installed app or its settings.
+        debug {
+            applicationIdSuffix = ".test"
+            versionNameSuffix = "-test"
+            manifestPlaceholders["appLabel"] = "Cameo Test"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")

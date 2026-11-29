@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The test build shows up under its own name in Accessibility settings. -->
+    <string name="a11y_label">Cameo Test</string>
+</resources>

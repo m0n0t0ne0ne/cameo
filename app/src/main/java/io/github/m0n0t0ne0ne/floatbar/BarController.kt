@@ -58,12 +58,25 @@ class BarController(private val ctx: Context, private val windowType: Int) {
     }
 
     fun onConfigurationChanged() {
-        if (attached) relayout()
+        if (!attached) return
+        // Graphite and the wallpaper colours come from the system theme, which may have changed.
+        bar.style = BarStyle.from(ctx, prefs)
+        relayout()
+    }
+
+    /** A new wallpaper brings new colours: recolour the bar when it uses them. */
+    private val wallpaperListener = android.app.WallpaperManager.OnColorsChangedListener { _, which ->
+        if (attached && which and android.app.WallpaperManager.FLAG_SYSTEM != 0) {
+            bar.style = BarStyle.from(ctx, prefs)
+        }
     }
 
     fun destroy() {
         animator?.cancel()
         snapWorker.shutdown()
+        try {
+            android.app.WallpaperManager.getInstance(ctx).removeOnColorsChangedListener(wallpaperListener)
+        } catch (_: Exception) {}
         if (attached) {
             try { wm.removeView(bar) } catch (_: Exception) {}
             attached = false
@@ -75,6 +88,7 @@ class BarController(private val ctx: Context, private val windowType: Int) {
     private fun loadApps() {
         apps = prefs.apps.filter { Apps.exists(ctx, it) }
         val size = bar.dp(BarView.ICON).roundToInt()
+        bar.shape = prefs.barShape
         bar.style = BarStyle.from(ctx, prefs)
         bar.apps = apps.map { Apps.roundIcon(ctx, it, size, prefs.iconStyle) }
         Shiz.setManagedPackages(apps.map { it.packageName })
@@ -362,7 +376,8 @@ class BarController(private val ctx: Context, private val windowType: Int) {
             val colour = shim.launchColour(app)
             val ready = { Shiz.tasks()?.any { it.pkg == pkg && it.visible } ?: false }
             collapseInstantly()
-            if (prefs.smoothBackground && Shiz.service != null) {
+            // With Shizuku, always hide the launcher's wallpaper jump behind a snapshot.
+            if (Shiz.service != null) {
                 // Snapshot first (about 0.1 s, after the bar has redrawn collapsed).
                 bar.postOnAnimation {
                     snapWorker.execute {
@@ -465,6 +480,10 @@ class BarController(private val ctx: Context, private val windowType: Int) {
             windowAnimations = 0
         }
         disableMoveAnimation(params)
+        try {
+            android.app.WallpaperManager.getInstance(ctx)
+                .addOnColorsChangedListener(wallpaperListener, android.os.Handler(android.os.Looper.getMainLooper()))
+        } catch (_: Exception) {}
         setupTouch()
         loadApps()
         layoutCollapsed()

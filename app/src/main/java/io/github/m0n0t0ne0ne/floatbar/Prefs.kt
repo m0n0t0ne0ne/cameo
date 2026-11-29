@@ -44,6 +44,31 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_BAR_COLOR, BAR_BLACK) ?: BAR_BLACK
         set(value) = sp.edit().putString(KEY_BAR_COLOR, value).apply()
 
+    /** One of the SHAPE_* bar shapes. */
+    var barShape: String
+        get() = sp.getString(KEY_BAR_SHAPE, SHAPE_CLASSIC) ?: SHAPE_CLASSIC
+        set(value) = sp.edit().putString(KEY_BAR_SHAPE, value).apply()
+
+    /** With the wallpaper preset: which of the wallpaper's colours to use (a BarStyle.TONE_* key). */
+    var wallpaperTone: String
+        get() = sp.getString(KEY_WALLPAPER_TONE, BarStyle.TONE_PRIMARY) ?: BarStyle.TONE_PRIMARY
+        set(value) = sp.edit().putString(KEY_WALLPAPER_TONE, value).apply()
+
+    /** Draw the thin lighter outline around the bar and its handle. */
+    var barOutline: Boolean
+        get() = sp.getBoolean(KEY_BAR_OUTLINE, true)
+        set(value) = sp.edit().putBoolean(KEY_BAR_OUTLINE, value).apply()
+
+    /** Colour of the bar's accent dot (red by default): one of the BAR_* presets. */
+    var dotColorPreset: String
+        get() = sp.getString(KEY_DOT_COLOR, BAR_RED) ?: BAR_RED
+        set(value) = sp.edit().putString(KEY_DOT_COLOR, value).apply()
+
+    /** With the wallpaper dot preset: which wallpaper colour (a BarStyle.TONE_* key). */
+    var dotWallpaperTone: String
+        get() = sp.getString(KEY_DOT_WALLPAPER_TONE, BarStyle.TONE_ACCENT) ?: BarStyle.TONE_ACCENT
+        set(value) = sp.edit().putString(KEY_DOT_WALLPAPER_TONE, value).apply()
+
     /** Bar opacity, 0.4–1.0. */
     var barOpacity: Float
         get() = sp.getFloat(KEY_BAR_OPACITY, 0.7f)
@@ -53,16 +78,6 @@ class Prefs(context: Context) {
     var iconStyle: String
         get() = sp.getString(KEY_ICONS, ICONS_THEMED) ?: ICONS_THEMED
         set(value) = sp.edit().putString(KEY_ICONS, value).apply()
-
-    /** With Shizuku: send apps Nothing would turn into floating bubbles to the background instead. */
-    var noBubbles: Boolean
-        get() = sp.getBoolean(KEY_NO_BUBBLES, true)
-        set(value) = sp.edit().putBoolean(KEY_NO_BUBBLES, value).apply()
-
-    /** Experimental: hide the launcher's wallpaper jump behind a snapshot (needs Shizuku). */
-    var smoothBackground: Boolean
-        get() = sp.getBoolean("smooth_background", false)
-        set(value) = sp.edit().putBoolean("smooth_background", value).apply()
 
     var running: Set<String>
         get() = sp.getStringSet(KEY_RUNNING, emptySet()) ?: emptySet()
@@ -88,15 +103,23 @@ class Prefs(context: Context) {
         const val BAR_RED = "red"
         const val BAR_WALLPAPER = "wallpaper"
 
+        const val SHAPE_CLASSIC = "classic"
+        const val SHAPE_MENISCUS = "meniscus"
+        const val SHAPE_CAPSULE = "capsule"
+
         const val ICONS_THEMED = "themed"
         const val ICONS_ORIGINAL = "original"
         const val ICONS_PACK_PREFIX = "pack:"
 
         private const val KEY_BAR_COLOR = "bar_color"
         private const val KEY_BAR_OPACITY = "bar_opacity"
+        private const val KEY_BAR_SHAPE = "bar_shape"
+        private const val KEY_WALLPAPER_TONE = "wallpaper_tone"
+        private const val KEY_BAR_OUTLINE = "bar_outline"
+        private const val KEY_DOT_COLOR = "dot_color"
+        private const val KEY_DOT_WALLPAPER_TONE = "dot_wallpaper_tone"
         private const val KEY_ICONS = "icons"
         private const val KEY_RUNNING = "running"
-        private const val KEY_NO_BUBBLES = "no_bubbles"
         private const val KEY_APPS = "apps"
         private const val KEY_LEFT = "on_left"
         private const val KEY_Y = "center_y"

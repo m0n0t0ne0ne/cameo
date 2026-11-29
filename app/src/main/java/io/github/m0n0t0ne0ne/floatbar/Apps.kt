@@ -131,24 +131,98 @@ object Apps {
         val bg = context.getColor(android.R.color.system_neutral1_900)
         val fg = context.getColor(android.R.color.system_neutral1_50)
         canvas.drawCircle(size / 2f, size / 2f, size / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg })
-        val mono = (icon as? AdaptiveIconDrawable)?.monochrome
-        val glyph = if (mono != null) {
-            val raw = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            val m = mono.mutate()
-            m.colorFilter = PorterDuffColorFilter(fg, PorterDuff.Mode.SRC_IN)
-            // Adaptive layers are 108 units with the visible 72 in the middle; extend the bounds to match.
-            val pad = size / 4
-            m.setBounds(-pad, -pad, size + pad, size + pad)
-            m.draw(Canvas(raw))
-            raw
-        } else {
-            glyphFromColourIcon(icon, size, fg)
+        val adaptive = icon as? AdaptiveIconDrawable
+        val mono = adaptive?.monochrome
+        val glyph = when {
+            mono != null -> tintedLayer(mono, size, fg)
+            // No monochrome layer: the foreground layer alone is usually the logo, with any
+            // artwork (a seasonal pattern, a colour plate) in the background layer. Nothing's
+            // launcher themes these icons the same way.
+            else -> adaptive?.let { glyphFromForeground(it, size, fg) }
+                ?: glyphFromColourIcon(icon, size, fg)
         }
         // Apps draw their glyphs at very different sizes inside the icon (a calculator's can be half
         // the size of a shield's), so scale every glyph to the same visual size.
         canvas.drawBitmap(normaliseGlyph(glyph, size), 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         return true
     }
+
+    /** An adaptive icon layer drawn at [size], in its own colours, or tinted [tint] keeping only its shape. */
+    private fun drawLayer(layer: Drawable, size: Int, tint: Int? = null): Bitmap {
+        val raw = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val m = layer.constantState?.newDrawable()?.mutate() ?: layer.mutate()
+        if (tint != null) m.colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN)
+        // Adaptive layers are 108 units with the visible 72 in the middle; extend the bounds to match.
+        val pad = size / 4
+        m.setBounds(-pad, -pad, size + pad, size + pad)
+        m.draw(Canvas(raw))
+        return raw
+    }
+
+    private fun tintedLayer(layer: Drawable, size: Int, fg: Int) = drawLayer(layer, size, fg)
+
+    private fun lum(p: Int) =
+        (0.299f * ((p shr 16) and 0xFF) + 0.587f * ((p shr 8) and 0xFF) + 0.114f * (p and 0xFF)) / 255f
+
+    /**
+     * The glyph from the foreground layer, or null when that layer is a plate covering most of the
+     * icon (then the colour method does better).
+     *
+     * Each foreground pixel's opacity follows how much it stands out in brightness from the
+     * background layer, as it would on the real icon. Parts that contrast strongly are solid (Amazon's
+     * black smile on tan, Spectra's bright arcs on near-black); parts close to the background stay
+     * faint, as an outline (Spectra's dark track); details painted in the background's own shade
+     * become cut-outs (NCalc's keys on its calculator body).
+     */
+    private fun glyphFromForeground(icon: AdaptiveIconDrawable, size: Int, fg: Int): Bitmap? {
+        val foreground = icon.foreground ?: return null
+        val src = drawLayer(foreground, size)
+        val px = IntArray(size * size)
+        src.getPixels(px, 0, size, 0, 0, size, size)
+        val c = size / 2f
+        var inside = 0
+        var covered = 0
+        for (y in 0 until size) for (x in 0 until size) {
+            val dx = x + 0.5f - c
+            val dy = y + 0.5f - c
+            if (dx * dx + dy * dy > c * c) continue
+            inside++
+            if ((px[y * size + x] ushr 24) > 128) covered++
+        }
+        if (covered == 0 || covered > inside * FOREGROUND_MAX_COVER) return null
+
+        // The background's brightness: its average over the visible circle.
+        val bgLum = icon.background?.let { layer ->
+            val bpx = IntArray(size * size)
+            drawLayer(layer, size).getPixels(bpx, 0, size, 0, 0, size, size)
+            var sum = 0f
+            var count = 0
+            for (y in 0 until size) for (x in 0 until size) {
+                val dx = x + 0.5f - c
+                val dy = y + 0.5f - c
+                val p = bpx[y * size + x]
+                if (dx * dx + dy * dy > c * c || (p ushr 24) <= 128) continue
+                sum += lum(p); count++
+            }
+            if (count > 0) sum / count else null
+        } ?: 1f - lum(px[(size / 2) * size + size / 2]) // no background: assume it contrasts with the middle
+
+        val fgRgb = fg and 0x00FFFFFF
+        for (i in px.indices) {
+            val p = px[i]
+            val a = (p ushr 24) / 255f
+            val stand = (kotlin.math.abs(lum(p) - bgLum) / FOREGROUND_SOLID).coerceIn(0f, 1f)
+            px[i] = ((a * stand * 255).toInt() shl 24) or fgRgb
+        }
+        src.setPixels(px, 0, size, 0, 0, size, size)
+        return src
+    }
+
+    /** Brightness difference from the background at which a foreground part is fully solid. */
+    private const val FOREGROUND_SOLID = 0.45f
+
+    /** Share of the visible icon a foreground layer may cover and still be used as the glyph. */
+    private const val FOREGROUND_MAX_COVER = 0.6f
 
     /** Re-centres a glyph and scales it so its larger side is [GLYPH_FRACTION] of the icon. */
     private fun normaliseGlyph(src: Bitmap, size: Int): Bitmap {
@@ -173,6 +247,13 @@ object Apps {
 
     /** Visual size of every themed glyph, as a fraction of the icon circle. */
     private const val GLYPH_FRACTION = 0.5f
+
+    /**
+     * Glyphs made from colour icons: brightness differences from the icon's background below
+     * [GLYPH_NOISE] are dropped, and the glyph is fully opaque [GLYPH_RAMP] above that.
+     */
+    private const val GLYPH_NOISE = 0.08f
+    private const val GLYPH_RAMP = 0.14f
 
     /**
      * Apps without a monochrome layer: render the colour icon, then keep only what stands out from
@@ -206,7 +287,12 @@ object Apps {
         for (i in px.indices) {
             val p = px[i]
             val a = (p ushr 24) / 255f
-            val contrast = (kotlin.math.abs(lum(p) - ref) * 2.2f).coerceIn(0f, 1f)
+            // Ignore small differences (gradients and texture in the icon's background, which
+            // otherwise came out as a faint grey disc and kept the glyph from being scaled up), and
+            // make anything that clearly stands out solid, so a multi-colour detail such as a
+            // striped ribbon reads as one shape.
+            val diff = kotlin.math.abs(lum(p) - ref)
+            val contrast = ((diff - GLYPH_NOISE) / GLYPH_RAMP).coerceIn(0f, 1f)
             val outA = (a * contrast * 255).toInt()
             px[i] = (outA shl 24) or fgRgb
         }
