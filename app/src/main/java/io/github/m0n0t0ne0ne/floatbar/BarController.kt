@@ -89,6 +89,8 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         apps = prefs.apps.filter { Apps.exists(ctx, it) }
         val size = bar.dp(BarView.ICON).roundToInt()
         bar.shape = prefs.barShape
+        bar.horizontal = prefs.openHorizontal
+        bar.lineBreakAfter = prefs.lineBreakAfter
         bar.style = BarStyle.from(ctx, prefs)
         bar.apps = apps.map { Apps.roundIcon(ctx, it, size, prefs.iconStyle) }
         Shiz.setManagedPackages(apps.map { it.packageName })
@@ -118,14 +120,18 @@ class BarController(private val ctx: Context, private val windowType: Int) {
     }
 
     /**
-     * The dock opens from the sliver's top edge and grows downward, so nothing appears to jump.
-     * It only starts higher when there isn't room below.
+     * The column opens from the sliver's top edge and grows downward, so nothing appears to jump;
+     * the row opens centred on the sliver. Either only moves when there isn't room on screen.
      */
     private fun expandedTop(s: Screen): Float {
-        bar.maxExpandedH = (s.h - s.bottom - s.top).toFloat()
-        val eh = bar.shownExpandedH(apps.size)
+        // The row may run all the way across, stopping as far short of the far edge as the
+        // Capsule floats off its own (which also leaves the shadow room).
+        bar.maxLength = if (bar.horizontal) s.w - bar.dp(BarView.CAPSULE_GAP) else (s.h - s.bottom - s.top).toFloat()
+        val eh = bar.openH(apps.size)
         val max = (s.h - s.bottom - eh).coerceAtLeast(s.top.toFloat())
-        return collapsedTop(s).coerceIn(s.top.toFloat(), max)
+        val cTop = collapsedTop(s)
+        val want = if (bar.horizontal) cTop + (bar.collapsedH - eh) / 2f else cTop
+        return want.coerceIn(s.top.toFloat(), max)
     }
 
     /** Small window that only covers the sliver (plus shadow room). */
@@ -150,8 +156,8 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         val cTop = collapsedTop(s)
         val eTop = expandedTop(s)
         val winTop = minOf(cTop, eTop) - bar.pad
-        val winBottom = maxOf(cTop + bar.collapsedH, eTop + bar.shownExpandedH(apps.size)) + bar.pad
-        val w = (bar.expandedW + bar.pad).roundToInt()
+        val winBottom = maxOf(cTop + bar.collapsedH, eTop + bar.openH(apps.size)) + bar.pad
+        val w = (maxOf(bar.collapsedW, bar.openW(apps.size)) + bar.pad).roundToInt()
         params.width = w
         params.height = (winBottom - winTop).roundToInt()
         params.x = if (prefs.onLeft) 0 else s.w - w
@@ -250,6 +256,7 @@ class BarController(private val ctx: Context, private val windowType: Int) {
                     downRawX = e.rawX; downRawY = e.rawY
                     downWinX = params.x; downWinY = params.y
                     moved = false
+                    pressedClosed = true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downRawX
@@ -264,8 +271,15 @@ class BarController(private val ctx: Context, private val windowType: Int) {
                         update()
                     }
                 }
-                MotionEvent.ACTION_UP -> if (moved) endDrag() else expand()
-                MotionEvent.ACTION_CANCEL -> if (moved) endDrag()
+                MotionEvent.ACTION_UP -> {
+                    // Only a press that began on the closed bar opens it: the tail of the tap that
+                    // just launched an app (the dock closes under the finger) must not reopen the
+                    // dock over the app.
+                    val opens = pressedClosed && SystemClock.uptimeMillis() - lastLaunchAt > 700
+                    pressedClosed = false
+                    if (moved) endDrag() else if (opens) expand()
+                }
+                MotionEvent.ACTION_CANCEL -> { pressedClosed = false; if (moved) endDrag() }
             }
             true
         }
@@ -274,6 +288,8 @@ class BarController(private val ctx: Context, private val windowType: Int) {
     // ---- Dock taps and long-presses ----
     private var expandedAt = 0L
     private var lastLaunchAt = 0L
+    /** A press started on the closed bar and hasn't ended yet. */
+    private var pressedClosed = false
     private var pressHit: BarView.Hit? = null
     private var longPressed = false
     private val longPress = Runnable {
@@ -287,26 +303,33 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         }
     }
 
-    // Scrolling the icon column (only when the dock is taller than the screen).
-    private var dockDownY = 0f
+    // Scrolling the icons (only when the dock is longer than the screen).
+    private var dockDownAlong = 0f
     private var dockScrollStart = 0f
     private var dockScrolling = false
+
+    /** Touch position along the dock: down the column, or away from the edge along the row. */
+    private fun along(e: MotionEvent) = when {
+        !bar.horizontal -> e.y
+        prefs.onLeft -> e.x
+        else -> -e.x
+    }
 
     private fun handleDockTouch(e: MotionEvent) {
         if (bar.maxScroll > 0f) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    dockDownY = e.y; dockScrollStart = bar.scroll; dockScrolling = false
+                    dockDownAlong = along(e); dockScrollStart = bar.scroll; dockScrolling = false
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dy = e.y - dockDownY
-                    if (!dockScrolling && abs(dy) > ViewConfiguration.get(ctx).scaledTouchSlop) {
+                    val delta = along(e) - dockDownAlong
+                    if (!dockScrolling && abs(delta) > ViewConfiguration.get(ctx).scaledTouchSlop) {
                         dockScrolling = true
                         bar.removeCallbacks(longPress)
                         pressHit = null
                     }
                     if (dockScrolling) {
-                        bar.scroll = dockScrollStart - dy
+                        bar.scroll = dockScrollStart - delta
                         return
                     }
                 }

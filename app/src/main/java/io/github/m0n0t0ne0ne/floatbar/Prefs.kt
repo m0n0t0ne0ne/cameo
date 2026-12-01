@@ -12,7 +12,7 @@ class Prefs(context: Context) {
             .split('|')
             .mapNotNull { ComponentName.unflattenFromString(it) }
         set(value) = sp.edit()
-            .putString(KEY_APPS, value.take(MAX_APPS).joinToString("|") { it.flattenToString() })
+            .putString(KEY_APPS, value.joinToString("|") { it.flattenToString() })
             .apply()
 
     /** true = docked on the left edge, false = right edge. */
@@ -38,6 +38,18 @@ class Prefs(context: Context) {
     var longPressOpensOtherWay: Boolean
         get() = sp.getBoolean(KEY_LONG_PRESS_OTHER, false)
         set(value) = sp.edit().putBoolean(KEY_LONG_PRESS_OTHER, value).apply()
+
+    /** Open the dock as a row growing in from the screen edge (true) or as a column (false). */
+    var openHorizontal: Boolean
+        get() = sp.getBoolean(KEY_HORIZONTAL, false)
+        set(value) = sp.edit().putBoolean(KEY_HORIZONTAL, value).apply()
+
+    /** With more apps than this the open dock holds two lines; LINE_BREAK_NEVER keeps it to one. */
+    var lineBreakAfter: Int
+        get() = sp.getInt(KEY_LINE_BREAK, LINE_BREAK_NEVER).let {
+            if (it == LINE_BREAK_NEVER) it else it.coerceIn(MIN_LINE_BREAK, MAX_LINE_BREAK)
+        }
+        set(value) = sp.edit().putInt(KEY_LINE_BREAK, value).apply()
 
     /** One of the BAR_* presets. */
     var barColorPreset: String
@@ -95,7 +107,10 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_ASKED_NOTIF, value).apply()
 
     companion object {
-        const val MAX_APPS = 10
+        /** Choices for when the dock starts a second line: after 2 to 12 apps, or never. */
+        const val MIN_LINE_BREAK = 2
+        const val MAX_LINE_BREAK = 12
+        const val LINE_BREAK_NEVER = 0
 
         const val BAR_BLACK = "black"
         const val BAR_GRAPHITE = "graphite"
@@ -114,6 +129,8 @@ class Prefs(context: Context) {
         private const val KEY_BAR_COLOR = "bar_color"
         private const val KEY_BAR_OPACITY = "bar_opacity"
         private const val KEY_BAR_SHAPE = "bar_shape"
+        private const val KEY_HORIZONTAL = "open_horizontal"
+        private const val KEY_LINE_BREAK = "line_break_after"
         private const val KEY_WALLPAPER_TONE = "wallpaper_tone"
         private const val KEY_BAR_OUTLINE = "bar_outline"
         private const val KEY_DOT_COLOR = "dot_color"

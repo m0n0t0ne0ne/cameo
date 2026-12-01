@@ -1,12 +1,12 @@
 # Cameo
 
-An edge-bar app launcher for Nothing Phone that opens up to 10 apps as floating pop-up windows.
+An edge-bar app launcher for Nothing Phone that opens your apps as floating pop-up windows.
 
 **See it in action:** https://m0n0t0ne0ne.github.io/cameo/
 
 ## Features
 
-- A slim bar on the screen edge that expands into up to 10 app shortcuts
+- A slim bar on the screen edge that expands into a column or row of app shortcuts, on one line or two
 - Opens each app as a Nothing OS pop-up window instead of full screen
 - With Shizuku: brings a backgrounded app back as a pop-up, clears Nothing's floating bubbles and
   closes apps
@@ -25,7 +25,7 @@ An edge-bar app launcher for Nothing Phone that opens up to 10 apps as floating 
 ## Install
 
 1. On your phone, download `Cameo.apk` from the [latest release](https://github.com/m0n0t0ne0ne/cameo/releases/latest) and open it. Allow your browser to install apps if Android asks.
-2. Open Cameo, pick up to ten apps and tap Done.
+2. Open Cameo, pick your apps and tap Done.
 3. Turn on Settings › Accessibility › Installed apps › Cameo. If the switch is greyed out ("Restricted
    setting"), go to Settings › Apps › Cameo › ⋮ › Allow restricted settings first.
 4. Optional: start [Shizuku](https://shizuku.rikka.app/) with Wireless debugging, then tap Allow in

@@ -43,6 +43,9 @@ import androidx.recyclerview.widget.RecyclerView
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
+/** App icons the summary on the main page shows before counting the rest. */
+private const val STRIP_ICONS = 10
+
 /**
  * Settings. Two pages in one activity:
  *
@@ -87,7 +90,6 @@ class MainActivity : Activity() {
     // Apps page
     private lateinit var appsHeader: View
     private lateinit var counter: TextView
-    private lateinit var segments: List<View>
     private lateinit var adapter: AppAdapter
     private lateinit var orderList: LinearLayout
     private lateinit var undoRow: LinearLayout
@@ -253,6 +255,29 @@ class MainActivity : Activity() {
         barCard.addView(block("Shape", null, shapeControl.view))
 
         barCard.addView(divider())
+        val directionControl = Segmented(
+            options = { listOf("column" to "Column", "row" to "Row") },
+            selected = { if (prefs.openHorizontal) "row" else "column" },
+            pick = { prefs.openHorizontal = it == "row"; applyToBar() },
+        )
+        barCard.addView(block("Opens as", null, directionControl.view))
+
+        barCard.addView(divider())
+        // Slider from MIN_LINE_BREAK to MAX_LINE_BREAK apps, with one more step at the end for never.
+        val lineValue = valueText()
+        val neverStep = Prefs.MAX_LINE_BREAK - Prefs.MIN_LINE_BREAK + 1
+        fun lineAfter(p: Int) = if (p >= neverStep) Prefs.LINE_BREAK_NEVER else Prefs.MIN_LINE_BREAK + p
+        fun lineLabel(after: Int) = if (after == Prefs.LINE_BREAK_NEVER) "Never" else "After $after apps"
+        val lineStart = prefs.lineBreakAfter.let { if (it == Prefs.LINE_BREAK_NEVER) neverStep else it - Prefs.MIN_LINE_BREAK }
+        val lineSeek = slider(neverStep, lineStart, "Second line") { p, fromUser ->
+            val after = lineAfter(p)
+            lineValue.text = lineLabel(after)
+            if (fromUser) { prefs.lineBreakAfter = after; applyToBar() }
+        }
+        lineValue.text = lineLabel(prefs.lineBreakAfter)
+        barCard.addView(block("Second line", lineValue, lineSeek, gap = 6f))
+
+        barCard.addView(divider())
         val barValue = valueText()
         barColours = ColourPicker(
             presets = listOf(
@@ -281,33 +306,10 @@ class MainActivity : Activity() {
 
         barCard.addView(divider())
         val opacityValue = valueText()
-        val seek = SeekBar(this).also { opacitySeek = it }.apply {
-            max = 60
-            progress = ((prefs.barOpacity - 0.4f) * 100).roundToInt()
-            // Solid 2dp track and an 18dp thumb, like the system Settings sliders (the stock
-            // SeekBar fades its unfilled track).
-            fun line(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(1f).toFloat(); setSize(0, dp(2f)) }
-            progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
-                line(sliderOff),
-                android.graphics.drawable.ClipDrawable(line(sliderOn), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL),
-            )).apply {
-                setId(0, android.R.id.background); setId(1, android.R.id.progress)
-                setLayerGravity(0, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
-                setLayerGravity(1, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
-            }
-            thumb = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(sliderOn); setSize(dp(18f), dp(18f)) }
-            splitTrack = false
-            setPadding(dp(10f), 0, dp(10f), 0)
-            contentDescription = "Bar opacity"
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    opacityValue.text = "${40 + p}%"
-                    if (fromUser) { prefs.barOpacity = (40 + p) / 100f; applyToBar() }
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
+        val seek = slider(60, ((prefs.barOpacity - 0.4f) * 100).roundToInt(), "Bar opacity") { p, fromUser ->
+            opacityValue.text = "${40 + p}%"
+            if (fromUser) { prefs.barOpacity = (40 + p) / 100f; applyToBar() }
+        }.also { opacitySeek = it }
         opacityValue.text = "${40 + seek.progress}%"
         barCard.addView(block("Opacity", opacityValue, seek, gap = 6f))
 
@@ -439,7 +441,7 @@ class MainActivity : Activity() {
             progress = 1f
             expandedTop = inset
             collapsedTop = inset
-            maxExpandedH = viewH - 2 * inset
+            maxLength = viewH - 2 * inset
             pivotX = dp(110f).toFloat()
             pivotY = 0f
             scaleX = previewScale
@@ -484,6 +486,19 @@ class MainActivity : Activity() {
             v.style = style
         }
         previewClosed.collapsedTop = (dp(216f) - previewClosed.collapsedH) / 2f
+        // The open column stands at the right edge; the open row runs along the bottom from it.
+        val viewH = (dp(216f) / previewScale).roundToInt()
+        val inset = dp(14f) / previewScale
+        val row = prefs.openHorizontal
+        val n = selected.size
+        previewOpen.horizontal = row
+        previewOpen.lineBreakAfter = prefs.lineBreakAfter
+        previewOpen.expandedTop = if (row) viewH - inset - previewOpen.rowThickness(n) else inset
+        val openW = if (row) viewH else maxOf(dp(110f), (previewOpen.expandedW(n) + previewOpen.pad).roundToInt())
+        (previewOpen.layoutParams as FrameLayout.LayoutParams).let { lp ->
+            if (lp.width != openW) { lp.width = openW; previewOpen.layoutParams = lp }
+        }
+        previewOpen.pivotX = openW.toFloat()
         val apps = selected.toList()
         val iconStyle = prefs.iconStyle
         val size = dp(BarView.ICON)
@@ -516,7 +531,7 @@ class MainActivity : Activity() {
 
     private fun renderAppsStrip() {
         if (!::appsStrip.isInitialized) return
-        appsCount.text = "${selected.size} of ${Prefs.MAX_APPS}"
+        appsCount.text = appCountLabel()
         appsStrip.removeAllViews()
         if (selected.isEmpty()) {
             appsStrip.addView(text("No apps yet. Tap to add some.", 13f, muted, Fonts.sans))
@@ -524,7 +539,9 @@ class MainActivity : Activity() {
         }
         val style = prefs.iconStyle
         val size = dp(24f)
-        selected.forEachIndexed { i, c ->
+        // As many icons as fit on one line; the rest are counted.
+        val shownCount = if (selected.size > STRIP_ICONS) STRIP_ICONS - 1 else selected.size
+        selected.take(shownCount).forEachIndexed { i, c ->
             val icon = ImageView(this)
             appsStrip.addView(icon, LinearLayout.LayoutParams(size, size).apply { if (i > 0) leftMargin = dp(5f) })
             io.execute {
@@ -532,7 +549,14 @@ class MainActivity : Activity() {
                 runOnUiThread { icon.setImageBitmap(bmp) }
             }
         }
+        if (shownCount < selected.size) {
+            appsStrip.addView(text("+${selected.size - shownCount}", 13f, muted, Fonts.sans).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, size).apply { leftMargin = dp(8f) })
+        }
     }
+
+    private fun appCountLabel() = if (selected.size == 1) "1 app" else "${selected.size} apps"
 
     // ---- System: accessibility overlay and Shizuku ----
 
@@ -610,17 +634,6 @@ class MainActivity : Activity() {
         counter = text("", 15f, accentLight, Fonts.dot).apply { letterSpacing = 0.08f }
         top.addView(counter)
         h.addView(top)
-
-        val segRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(4f), 0, dp(4f), 0)
-        }
-        segments = (0 until Prefs.MAX_APPS).map { i ->
-            View(this).also { v ->
-                segRow.addView(v, LinearLayout.LayoutParams(0, dp(4f), 1f).apply { if (i > 0) leftMargin = dp(5f) })
-            }
-        }
-        h.addView(segRow, lp(top = 10f))
 
         h.addView(sectionTitle("IN YOUR BAR"))
         h.addView(text("Drag ≡ or use the arrows to reorder. Swipe left to remove. The top of the list is the top of the bar.",
@@ -766,6 +779,34 @@ class MainActivity : Activity() {
         if (sub != null) texts.addView(text(sub, 13f, muted, Fonts.sans), lp(top = 3f))
         addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(12f) })
         if (right != null) addView(right)
+    }
+
+    /**
+     * A slider from 0 to [max]: a solid 2dp track and an 18dp thumb, like the system Settings
+     * sliders (the stock SeekBar fades its unfilled track). [change] gets the value and whether
+     * the user moved it.
+     */
+    private fun slider(max: Int, value: Int, description: String, change: (Int, Boolean) -> Unit) = SeekBar(this).apply {
+        this.max = max
+        progress = value
+        fun line(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(1f).toFloat(); setSize(0, dp(2f)) }
+        progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
+            line(sliderOff),
+            android.graphics.drawable.ClipDrawable(line(sliderOn), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL),
+        )).apply {
+            setId(0, android.R.id.background); setId(1, android.R.id.progress)
+            setLayerGravity(0, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
+            setLayerGravity(1, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
+        }
+        thumb = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(sliderOn); setSize(dp(18f), dp(18f)) }
+        splitTrack = false
+        setPadding(dp(10f), 0, dp(10f), 0)
+        contentDescription = description
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) = change(p, fromUser)
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
     }
 
     /** A titled block: title and current value on one line, the control full width under it. */
@@ -1143,7 +1184,7 @@ class MainActivity : Activity() {
         val (index, c) = lastRemoved ?: return
         undoRow.removeCallbacks(hideUndo)
         hideUndo.run()
-        if (c !in selected && selected.size < Prefs.MAX_APPS) selected.add(index.coerceAtMost(selected.size), c)
+        if (c !in selected) selected.add(index.coerceAtMost(selected.size), c)
         applyApps()
     }
 
@@ -1230,13 +1271,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateCounter() {
-        counter.text = "${selected.size}/${Prefs.MAX_APPS}"
-        segments.forEachIndexed { i, v ->
-            v.background = GradientDrawable().apply {
-                cornerRadius = dp(2f).toFloat()
-                setColor(if (i < selected.size) accentLight else raised)
-            }
-        }
+        counter.text = "${selected.size}"
         renderAppsStrip()
     }
 
@@ -1267,7 +1302,7 @@ class MainActivity : Activity() {
 
     private fun toggle(c: ComponentName) {
         if (c in selected) selected.remove(c)
-        else if (selected.size < Prefs.MAX_APPS) selected.add(c)
+        else selected.add(c)
         // Saved straight away, like every other change here.
         prefs.apps = selected.toList()
         if (prefs.barEnabled) Bar.start(this)
@@ -1341,7 +1376,6 @@ class MainActivity : Activity() {
             val h = holder as? AppHolder ?: return
             val entry = shown[position - 1]
             val isOn = entry.component in selected
-            val full = selected.size >= Prefs.MAX_APPS
             h.label.text = entry.label
             // Show the real app name when the launcher label differs, and the package when names clash.
             val extra = buildList {
@@ -1351,8 +1385,6 @@ class MainActivity : Activity() {
             h.detail.text = extra
             h.detail.visibility = if (extra.isEmpty()) View.GONE else View.VISIBLE
             h.toggle.on = isOn
-            h.row.alpha = if (!isOn && full) 0.4f else 1f
-            h.row.isEnabled = isOn || !full
             h.row.contentDescription = entry.label + if (isOn) ", in your bar" else ""
             h.row.setOnClickListener { toggle(entry.component) }
 

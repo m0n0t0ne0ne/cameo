@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.m0n0t0ne0ne.floatbar"
         minSdk = 31
         targetSdk = 36
-        versionCode = 23
-        versionName = "0.9.1"
+        versionCode = 24
+        versionName = "0.10.0"
         manifestPlaceholders["appLabel"] = "Cameo"
     }
     signingConfigs {
