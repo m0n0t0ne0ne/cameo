@@ -167,10 +167,9 @@ object Apps {
             val d = sizePx * frac
             canvas.drawBitmap(colour, null, android.graphics.RectF(half - d / 2, half - d / 2, half + d / 2, half + d / 2), paint)
         } else {
-            val fg = if (look.glyph == IconLook.GLYPH_BLACK) Color.parseColor("#111111")
-            else context.getColor(android.R.color.system_neutral1_50)
-            val frac = when (look.size) { IconLook.SIZE_SMALL -> 0.38f; IconLook.SIZE_MEDIUM -> GLYPH_FRACTION; else -> 0.62f }
-            canvas.drawBitmap(normaliseGlyph(glyphOf(src, sizePx, fg), sizePx, frac), 0f, 0f, paint)
+            // Exactly Clear's White and Black: its glyph method, colours and sizes.
+            val fg = if (look.glyph == IconLook.GLYPH_BLACK) Color.BLACK else Color.WHITE
+            canvas.drawBitmap(normaliseGlyph(clearGlyph(src, sizePx * 2, fg), sizePx, clearGlyphFraction(look)), 0f, 0f, paint)
         }
         iconCache.put(key, bmp)
         return bmp
@@ -248,43 +247,113 @@ object Apps {
             // No monochrome layer: the foreground layer alone is usually the logo, with any
             // artwork (a seasonal pattern, a colour plate) in the background layer. Nothing's
             // launcher themes these icons the same way.
-            adaptive != null -> glyphFromForeground(adaptive, size, fg) ?: glyphFromColourIcon(icon, size, fg)
-            else -> silhouette(icon, size, fg) ?: glyphFromColourIcon(icon, size, fg)
+            else -> adaptive?.let { glyphFromForeground(it, size, fg) }
+                ?: glyphFromColourIcon(icon, size, fg)
         }
     }
+
+    // ---- Clear's glyph method (Clear's IconRenderer, ported line for line) ----
+    // A custom icon's White and Black glyphs come out exactly as Clear makes them.
 
     /**
-     * Icons drawn on a transparent background (icon pack icons, cut-out pictures): every visible
-     * pixel in [fg], keeping its opacity, so strokes stay strokes and fills become solid shapes, the
-     * way Clear makes its white icons. Null when the icon covers most of its square (a plate or a
-     * photo), where only the brightness method can find the logo.
+     * The glyph Clear draws for [icon] in [tint], uncropped, at [raw]×[raw]: an adaptive icon's
+     * monochrome layer, else its foreground; any other icon (icon pack icons, pictures) whole.
+     * Mostly-empty drawings keep their shape; filled shapes (coverage over 55%) keep only what
+     * contrasts with their main colour, so an icon pack's lines drawn over a colour block survive
+     * and the block drops out.
      */
-    private fun silhouette(icon: Drawable, size: Int, fg: Int): Bitmap? {
-        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val m = icon.constantState?.newDrawable()?.mutate() ?: icon.mutate()
-        m.setBounds(0, 0, size, size)
-        m.draw(Canvas(out))
-        val px = IntArray(size * size)
-        out.getPixels(px, 0, size, 0, 0, size, size)
-        val c = size / 2f
-        var inside = 0
-        var clear = 0
-        for (y in 0 until size) for (x in 0 until size) {
-            val dx = x + 0.5f - c
-            val dy = y + 0.5f - c
-            if (dx * dx + dy * dy > c * c) continue
-            inside++
-            if ((px[y * size + x] ushr 24) < 32) clear++
+    private fun clearGlyph(icon: Drawable, raw: Int, tint: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(raw, raw, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        var needsLuma = false
+        fun copy(d: Drawable) = d.constantState?.newDrawable()?.mutate() ?: d.mutate()
+        if (icon is AdaptiveIconDrawable) {
+            var layer = icon.monochrome
+            if (layer == null) {
+                layer = icon.foreground
+                needsLuma = true
+            }
+            if (layer != null) {
+                val l = copy(layer)
+                val ext = raw / 4 // layers are 108dp with a 72dp safe zone
+                l.setBounds(-ext, -ext, raw + ext, raw + ext)
+                l.draw(c)
+            }
+        } else {
+            val d = copy(icon)
+            d.setBounds(0, 0, raw, raw)
+            d.draw(c)
+            needsLuma = true
         }
-        if (clear < inside * SILHOUETTE_MIN_CLEAR) return null
-        val rgb = fg and 0x00FFFFFF
-        for (i in px.indices) px[i] = (px[i] and 0xFF000000.toInt()) or rgb
-        out.setPixels(px, 0, size, 0, 0, size, size)
-        return out
+        if (needsLuma && clearCoverage(bmp) > 0.55f) clearLumaToAlpha(bmp, tint) else clearTintSilhouette(bmp, tint)
+        return bmp
     }
 
-    /** Share of the icon's circle that must be transparent for it to be drawn as a silhouette. */
-    private const val SILHOUETTE_MIN_CLEAR = 0.2f
+    private fun clearCoverage(b: Bitmap): Float {
+        val w = b.width; val h = b.height
+        val px = IntArray(w * h)
+        b.getPixels(px, 0, w, 0, 0, w, h)
+        // Measured inside the central safe zone only.
+        var n = 0; var on = 0
+        for (y in h / 6 until h - h / 6) for (x in w / 6 until w - w / 6) {
+            n++
+            if ((px[y * w + x] ushr 24) > 200) on++
+        }
+        return if (n == 0) 0f else on / n.toFloat()
+    }
+
+    private fun clearTintSilhouette(b: Bitmap, tint: Int) {
+        val w = b.width; val h = b.height
+        val px = IntArray(w * h)
+        b.getPixels(px, 0, w, 0, 0, w, h)
+        val rgb = tint and 0xFFFFFF
+        for (i in px.indices) {
+            // Semi-transparent backdrop shapes (e.g. a faint circle) drop out; the glyph stays solid.
+            val a = (px[i] ushr 24) / 255f
+            val v = ((a - 0.55f) / 0.35f).coerceIn(0f, 1f)
+            px[i] = ((v * 255).toInt() shl 24) or rgb
+        }
+        b.setPixels(px, 0, w, 0, 0, w, h)
+    }
+
+    private fun clearLumaToAlpha(b: Bitmap, tint: Int) {
+        val w = b.width; val h = b.height
+        val px = IntArray(w * h)
+        b.getPixels(px, 0, w, 0, 0, w, h)
+        val hist = IntArray(256)
+        var cnt = 0
+        for (p in px) if ((p ushr 24) > 200) { hist[(lum(p) * 255).toInt()]++; cnt++ }
+        // Background is the dominant (median) brightness; the glyph is whatever contrasts strongly with it.
+        var med = 0
+        var acc = 0
+        while (med < 255 && acc + hist[med] < cnt / 2) { acc += hist[med]; med++ }
+        val bg = med / 255f
+        // Strongest contrast in the icon (98th percentile), so a white glyph on a light colour
+        // still comes out fully solid rather than grey.
+        val dh = IntArray(101)
+        var dn = 0
+        for (p in px) if ((p ushr 24) > 200) { dh[minOf(100, Math.round(kotlin.math.abs(lum(p) - bg) * 100))]++; dn++ }
+        var k = 100
+        acc = 0
+        while (k > 0 && acc + dh[k] < dn / 50) { acc += dh[k]; k-- }
+        val span = maxOf(0.2f, k / 100f)
+        val rgb = tint and 0xFFFFFF
+        for (i in px.indices) {
+            val p = px[i]
+            val a = p ushr 24
+            if (a == 0) { px[i] = 0; continue }
+            val rel = kotlin.math.abs(lum(p) - bg) / span
+            val v = ((rel - 0.4f) / 0.3f).coerceIn(0f, 1f)
+            px[i] = ((v * a).toInt() shl 24) or rgb
+        }
+        b.setPixels(px, 0, w, 0, 0, w, h)
+    }
+
+    /** Clear's glyph sizes (Small, Medium, Large); on a plate the glyph is 0.66 of that. */
+    private fun clearGlyphFraction(look: IconLook): Float {
+        val scale = when (look.size) { IconLook.SIZE_SMALL -> 0.56f; IconLook.SIZE_MEDIUM -> 0.70f; else -> 0.84f }
+        return if (look.background == IconLook.BG_NONE) scale else scale * 0.66f
+    }
 
     /** An adaptive icon layer drawn at [size], in its own colours, or tinted [tint] keeping only its shape. */
     private fun drawLayer(layer: Drawable, size: Int, tint: Int? = null): Bitmap {
