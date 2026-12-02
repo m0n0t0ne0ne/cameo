@@ -248,10 +248,43 @@ object Apps {
             // No monochrome layer: the foreground layer alone is usually the logo, with any
             // artwork (a seasonal pattern, a colour plate) in the background layer. Nothing's
             // launcher themes these icons the same way.
-            else -> adaptive?.let { glyphFromForeground(it, size, fg) }
-                ?: glyphFromColourIcon(icon, size, fg)
+            adaptive != null -> glyphFromForeground(adaptive, size, fg) ?: glyphFromColourIcon(icon, size, fg)
+            else -> silhouette(icon, size, fg) ?: glyphFromColourIcon(icon, size, fg)
         }
     }
+
+    /**
+     * Icons drawn on a transparent background (icon pack icons, cut-out pictures): every visible
+     * pixel in [fg], keeping its opacity, so strokes stay strokes and fills become solid shapes, the
+     * way Clear makes its white icons. Null when the icon covers most of its square (a plate or a
+     * photo), where only the brightness method can find the logo.
+     */
+    private fun silhouette(icon: Drawable, size: Int, fg: Int): Bitmap? {
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val m = icon.constantState?.newDrawable()?.mutate() ?: icon.mutate()
+        m.setBounds(0, 0, size, size)
+        m.draw(Canvas(out))
+        val px = IntArray(size * size)
+        out.getPixels(px, 0, size, 0, 0, size, size)
+        val c = size / 2f
+        var inside = 0
+        var clear = 0
+        for (y in 0 until size) for (x in 0 until size) {
+            val dx = x + 0.5f - c
+            val dy = y + 0.5f - c
+            if (dx * dx + dy * dy > c * c) continue
+            inside++
+            if ((px[y * size + x] ushr 24) < 32) clear++
+        }
+        if (clear < inside * SILHOUETTE_MIN_CLEAR) return null
+        val rgb = fg and 0x00FFFFFF
+        for (i in px.indices) px[i] = (px[i] and 0xFF000000.toInt()) or rgb
+        out.setPixels(px, 0, size, 0, 0, size, size)
+        return out
+    }
+
+    /** Share of the icon's circle that must be transparent for it to be drawn as a silhouette. */
+    private const val SILHOUETTE_MIN_CLEAR = 0.2f
 
     /** An adaptive icon layer drawn at [size], in its own colours, or tinted [tint] keeping only its shape. */
     private fun drawLayer(layer: Drawable, size: Int, tint: Int? = null): Bitmap {
