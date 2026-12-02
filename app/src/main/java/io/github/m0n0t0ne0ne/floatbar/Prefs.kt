@@ -91,6 +91,28 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_ICONS, ICONS_THEMED) ?: ICONS_THEMED
         set(value) = sp.edit().putString(KEY_ICONS, value).apply()
 
+    /**
+     * One app's own icon, overriding [iconStyle]: ICONS_THEMED, ICONS_ORIGINAL, ICONS_PACK_PREFIX +
+     * package (that pack's icon for the app), ICONS_PACK_ICON_PREFIX + package + ":" + drawable
+     * (any icon from a pack), or ICONS_IMAGE_PREFIX + file name (a picture in files/icons).
+     * Null follows [iconStyle].
+     */
+    fun iconFor(c: ComponentName): String? = icons.getString(c.flattenToString(), null)
+
+    fun setIconFor(c: ComponentName, style: String?) {
+        icons.edit().apply { if (style == null) remove(c.flattenToString()) else putString(c.flattenToString(), style) }.apply()
+    }
+
+    /** How the app's own icon is drawn; null draws it as it comes (see [IconLook.DEFAULT]). */
+    fun lookFor(c: ComponentName): IconLook? = IconLook.decode(icons.getString("look:" + c.flattenToString(), null))
+
+    fun setLookFor(c: ComponentName, look: IconLook?) {
+        val key = "look:" + c.flattenToString()
+        icons.edit().apply { if (look == null) remove(key) else putString(key, look.encode()) }.apply()
+    }
+
+    private val icons =context.getSharedPreferences("floatbar_icons", Context.MODE_PRIVATE)
+
     var running: Set<String>
         get() = sp.getStringSet(KEY_RUNNING, emptySet()) ?: emptySet()
         set(value) = sp.edit().putStringSet(KEY_RUNNING, value).apply()
@@ -125,6 +147,8 @@ class Prefs(context: Context) {
         const val ICONS_THEMED = "themed"
         const val ICONS_ORIGINAL = "original"
         const val ICONS_PACK_PREFIX = "pack:"
+        const val ICONS_PACK_ICON_PREFIX = "packicon:"
+        const val ICONS_IMAGE_PREFIX = "image:"
 
         private const val KEY_BAR_COLOR = "bar_color"
         private const val KEY_BAR_OPACITY = "bar_opacity"

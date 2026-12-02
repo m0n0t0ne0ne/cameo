@@ -10,7 +10,7 @@ An edge-bar app launcher for Nothing Phone that opens your apps as floating pop-
 - Opens each app as a Nothing OS pop-up window instead of full screen
 - With Shizuku: brings a backgrounded app back as a pop-up, clears Nothing's floating bubbles and
   closes apps
-- Icon packs, fonts and bar styling in the settings screen
+- Icon packs, fonts and bar styling in the settings screen, plus a custom icon for any app: a pack icon or your own picture, with its own glyph colour, background, plate colour and size
 - Reorder the dock by dragging; swipe an app left to remove it, with Undo
 - Starts again after a reboot
 

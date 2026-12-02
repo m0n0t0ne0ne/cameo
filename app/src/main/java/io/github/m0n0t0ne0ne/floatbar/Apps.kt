@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -92,8 +93,94 @@ object Apps {
         false
     }
 
-    /** The app's icon in the chosen style, drawn into a circle of [sizePx]. */
+    /**
+     * The app's icon drawn into a circle of [sizePx]: its own icon when one is set for it
+     * (Prefs.iconFor), otherwise in the bar's [style].
+     */
     fun roundIcon(context: Context, c: ComponentName, sizePx: Int, style: String = Prefs(context).iconStyle): Bitmap? {
+        val prefs = Prefs(context)
+        val own = prefs.iconFor(c) ?: return iconInStyle(context, c, sizePx, style)
+        val look = prefs.lookFor(c) ?: return iconInStyle(context, c, sizePx, own)
+        return customIcon(context, c, sizePx, own, look)
+    }
+
+    /** The icon [source] stands for (ICONS_ORIGINAL, a pack, a pack icon or a picture); the app's own if it's missing. */
+    private fun sourceDrawable(context: Context, c: ComponentName, source: String, appIcon: Drawable?): Drawable? = when {
+        source.startsWith(Prefs.ICONS_PACK_PREFIX) ->
+            IconPacks.icon(context, source.removePrefix(Prefs.ICONS_PACK_PREFIX), c)
+        source.startsWith(Prefs.ICONS_PACK_ICON_PREFIX) -> {
+            val rest = source.removePrefix(Prefs.ICONS_PACK_ICON_PREFIX)
+            IconPacks.drawable(context, rest.substringBefore(':'), rest.substringAfter(':'))
+        }
+        source.startsWith(Prefs.ICONS_IMAGE_PREFIX) ->
+            android.graphics.BitmapFactory.decodeFile(
+                java.io.File(customIconDir(context), source.removePrefix(Prefs.ICONS_IMAGE_PREFIX)).path
+            )?.let { android.graphics.drawable.BitmapDrawable(context.resources, it) }
+        else -> null
+    } ?: appIcon
+
+    /** [source] drawn in [look]: glyph colour, background, plate colour and size. */
+    fun customIcon(context: Context, c: ComponentName, sizePx: Int, source: String, look: IconLook): Bitmap? {
+        val key = c.flattenToString() + "@" + sizePx + "@" + source + "@" + look.encode()
+        iconCache.get(key)?.let { return it }
+        val appIcon = try { context.packageManager.getActivityIcon(c) } catch (_: Exception) { null }
+        val src = sourceDrawable(context, c, source, appIcon) ?: return null
+
+        // The icon in its own colours, filling the square.
+        val colour = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        src.setBounds(0, 0, sizePx, sizePx)
+        src.draw(Canvas(colour))
+
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val half = sizePx / 2f
+        canvas.clipPath(Path().apply { addCircle(half, half, half, Path.Direction.CW) })
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val plate = IconLook.plateColour(context, look.plate)
+
+        when (look.background) {
+            IconLook.BG_SOLID -> canvas.drawCircle(half, half, half, Paint(paint).apply { color = plate })
+            IconLook.BG_GLASS -> {
+                // A see-through plate with a light rim and a soft sheen across the top.
+                canvas.drawCircle(half, half, half, Paint(paint).apply { color = (plate and 0x00FFFFFF) or (0x66 shl 24) })
+                canvas.drawCircle(half, half, half, Paint(paint).apply {
+                    shader = android.graphics.LinearGradient(0f, 0f, 0f, sizePx.toFloat(),
+                        0x33FFFFFF, 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP)
+                })
+                val rim = sizePx * 0.03f
+                canvas.drawCircle(half, half, half - rim / 2, Paint(paint).apply {
+                    style = Paint.Style.STROKE; strokeWidth = rim; color = 0x40FFFFFF
+                })
+            }
+            IconLook.BG_BLUR -> {
+                // The icon's own colours, blurred (shrunk right down and stretched back) and dimmed a little.
+                val tiny = Bitmap.createScaledBitmap(colour, maxOf(4, sizePx / 12), maxOf(4, sizePx / 12), true)
+                val soft = Bitmap.createScaledBitmap(tiny, sizePx / 3, sizePx / 3, true)
+                val grow = sizePx * 0.2f
+                canvas.drawBitmap(soft, null, android.graphics.RectF(-grow, -grow, sizePx + grow, sizePx + grow), paint)
+                canvas.drawColor(0x40000000)
+            }
+        }
+
+        if (look.glyph == IconLook.GLYPH_ORIGINAL) {
+            val frac = when (look.size) { IconLook.SIZE_SMALL -> 0.6f; IconLook.SIZE_MEDIUM -> 0.78f; else -> 1f }
+            val d = sizePx * frac
+            canvas.drawBitmap(colour, null, android.graphics.RectF(half - d / 2, half - d / 2, half + d / 2, half + d / 2), paint)
+        } else {
+            val fg = if (look.glyph == IconLook.GLYPH_BLACK) Color.parseColor("#111111")
+            else context.getColor(android.R.color.system_neutral1_50)
+            val frac = when (look.size) { IconLook.SIZE_SMALL -> 0.38f; IconLook.SIZE_MEDIUM -> GLYPH_FRACTION; else -> 0.62f }
+            canvas.drawBitmap(normaliseGlyph(glyphOf(src, sizePx, fg), sizePx, frac), 0f, 0f, paint)
+        }
+        iconCache.put(key, bmp)
+        return bmp
+    }
+
+    /** Folder holding pictures chosen as app icons. */
+    fun customIconDir(context: Context) = java.io.File(context.filesDir, "icons").apply { mkdirs() }
+
+    /** The app's icon in exactly [style] (any value Prefs.iconFor can hold), drawn into a circle of [sizePx]. */
+    fun iconInStyle(context: Context, c: ComponentName, sizePx: Int, style: String): Bitmap? {
         val key = c.flattenToString() + "@" + sizePx + "@" + style
         iconCache.get(key)?.let { return it }
         val original = try {
@@ -112,6 +199,21 @@ object Apps {
                 IconPacks.icon(context, style.removePrefix(Prefs.ICONS_PACK_PREFIX), c)?.let {
                     it.setBounds(0, 0, sizePx, sizePx); it.draw(canvas); true
                 } ?: false
+            style.startsWith(Prefs.ICONS_PACK_ICON_PREFIX) -> {
+                val rest = style.removePrefix(Prefs.ICONS_PACK_ICON_PREFIX)
+                val pkg = rest.substringBefore(':')
+                IconPacks.drawable(context, pkg, rest.substringAfter(':'))?.let {
+                    it.setBounds(0, 0, sizePx, sizePx); it.draw(canvas); true
+                } ?: false
+            }
+            style.startsWith(Prefs.ICONS_IMAGE_PREFIX) -> {
+                val file = java.io.File(customIconDir(context), style.removePrefix(Prefs.ICONS_IMAGE_PREFIX))
+                android.graphics.BitmapFactory.decodeFile(file.path)?.let {
+                    canvas.drawBitmap(it, null, android.graphics.RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()),
+                        Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+                    true
+                } ?: false
+            }
             else -> false
         }
         if (!drawn) {
@@ -131,9 +233,17 @@ object Apps {
         val bg = context.getColor(android.R.color.system_neutral1_900)
         val fg = context.getColor(android.R.color.system_neutral1_50)
         canvas.drawCircle(size / 2f, size / 2f, size / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg })
+        // Apps draw their glyphs at very different sizes inside the icon (a calculator's can be half
+        // the size of a shield's), so scale every glyph to the same visual size.
+        canvas.drawBitmap(normaliseGlyph(glyphOf(icon, size, fg), size), 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+        return true
+    }
+
+    /** The icon's logo alone, in [fg]: its monochrome layer, or the best guess at one. */
+    private fun glyphOf(icon: Drawable, size: Int, fg: Int): Bitmap {
         val adaptive = icon as? AdaptiveIconDrawable
         val mono = adaptive?.monochrome
-        val glyph = when {
+        return when {
             mono != null -> tintedLayer(mono, size, fg)
             // No monochrome layer: the foreground layer alone is usually the logo, with any
             // artwork (a seasonal pattern, a colour plate) in the background layer. Nothing's
@@ -141,10 +251,6 @@ object Apps {
             else -> adaptive?.let { glyphFromForeground(it, size, fg) }
                 ?: glyphFromColourIcon(icon, size, fg)
         }
-        // Apps draw their glyphs at very different sizes inside the icon (a calculator's can be half
-        // the size of a shield's), so scale every glyph to the same visual size.
-        canvas.drawBitmap(normaliseGlyph(glyph, size), 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-        return true
     }
 
     /** An adaptive icon layer drawn at [size], in its own colours, or tinted [tint] keeping only its shape. */
@@ -224,8 +330,8 @@ object Apps {
     /** Share of the visible icon a foreground layer may cover and still be used as the glyph. */
     private const val FOREGROUND_MAX_COVER = 0.6f
 
-    /** Re-centres a glyph and scales it so its larger side is [GLYPH_FRACTION] of the icon. */
-    private fun normaliseGlyph(src: Bitmap, size: Int): Bitmap {
+    /** Re-centres a glyph and scales it so its larger side is [fraction] of the icon. */
+    private fun normaliseGlyph(src: Bitmap, size: Int, fraction: Float = GLYPH_FRACTION): Bitmap {
         val w = src.width; val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
@@ -237,7 +343,7 @@ object Apps {
         }
         if (r < l || b < t) return src
         val gw = (r - l + 1).toFloat(); val gh = (b - t + 1).toFloat()
-        val scale = size * GLYPH_FRACTION / maxOf(gw, gh)
+        val scale = size * fraction / maxOf(gw, gh)
         val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val dw = gw * scale; val dh = gh * scale
         val dst = android.graphics.RectF((size - dw) / 2f, (size - dh) / 2f, (size + dw) / 2f, (size + dh) / 2f)

@@ -48,6 +48,40 @@ object IconPacks {
         return try { pack.res.getDrawable(id, null) } catch (_: Exception) { null }
     }
 
+    /** One icon of a pack by its drawable name. */
+    @SuppressLint("DiscouragedApi")
+    fun drawable(context: Context, packPackage: String, name: String): Drawable? {
+        val pack = synchronized(loaded) { loaded.getOrPut(packPackage) { load(context, packPackage) } } ?: return null
+        val id = pack.res.getIdentifier(name, "drawable", packPackage)
+        if (id == 0) return null
+        return try { pack.res.getDrawable(id, null) } catch (_: Exception) { null }
+    }
+
+    /**
+     * Every icon a pack offers, by drawable name: its drawable.xml catalogue when it has one,
+     * otherwise every icon its appfilter.xml maps to an app.
+     */
+    @SuppressLint("DiscouragedApi")
+    fun allIcons(context: Context, packPackage: String): List<String> {
+        val pack = synchronized(loaded) { loaded.getOrPut(packPackage) { load(context, packPackage) } } ?: return emptyList()
+        val names = LinkedHashSet<String>()
+        try {
+            val xmlId = pack.res.getIdentifier("drawable", "xml", packPackage)
+            val parser: XmlPullParser? = if (xmlId != 0) pack.res.getXml(xmlId) else try {
+                Xml.newPullParser().apply { setInput(pack.res.assets.open("drawable.xml"), "UTF-8") }
+            } catch (_: Exception) { null }
+            if (parser != null) {
+                while (parser.next() != XmlPullParser.END_DOCUMENT) {
+                    if (parser.eventType == XmlPullParser.START_TAG && parser.name == "item") {
+                        parser.getAttributeValue(null, "drawable")?.let { names.add(it) }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        if (names.isEmpty()) names.addAll(pack.map.values.sorted())
+        return names.toList()
+    }
+
     fun forget() = synchronized(loaded) { loaded.clear() }
 
     @SuppressLint("DiscouragedApi")

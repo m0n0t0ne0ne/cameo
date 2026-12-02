@@ -46,6 +46,11 @@ import kotlin.math.roundToInt
 /** App icons the summary on the main page shows before counting the rest. */
 private const val STRIP_ICONS = 10
 
+private const val REQ_ICON_PICTURE = 7
+
+/** Pictures chosen as app icons are kept as squares of this size. */
+private const val ICON_PICTURE_PX = 256
+
 /**
  * Settings. Two pages in one activity:
  *
@@ -636,7 +641,7 @@ class MainActivity : Activity() {
         h.addView(top)
 
         h.addView(sectionTitle("IN YOUR BAR"))
-        h.addView(text("Drag ≡ or use the arrows to reorder. Swipe left to remove. The top of the list is the top of the bar.",
+        h.addView(text("Drag ≡ or use the arrows to reorder. Tap an app to change its icon. Swipe left to remove. The top of the list is the top of the bar.",
             13f, muted, Fonts.sans).apply { setPadding(dp(4f), 0, dp(4f), 0) }, lp(top = 2f))
         orderList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         h.addView(orderList, lp(top = 4f))
@@ -873,6 +878,8 @@ class MainActivity : Activity() {
         private val options: () -> List<Pair<String, String>>,
         private val selected: () -> String,
         private val pick: (String) -> Unit,
+        /** Up to this many options share the width equally; more scroll sideways. */
+        private val fitUpTo: Int = 3,
     ) {
         private val track = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -892,7 +899,7 @@ class MainActivity : Activity() {
         fun render() {
             track.removeAllViews()
             val opts = options()
-            val fit = opts.size <= 3
+            val fit = opts.size <= fitUpTo
             opts.forEach { (key, label) ->
                 val on = key == selected()
                 track.addView(text(label, 14f, if (on) accentDark else fg, Fonts.sans).apply {
@@ -1047,7 +1054,8 @@ class MainActivity : Activity() {
                 alpha = 0f
             }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             cell.addView(rowV, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            rowV.contentDescription = "${entry?.label ?: c.packageName}. Swipe left to remove."
+            rowV.contentDescription = "${entry?.label ?: c.packageName}. Tap to change its icon. Swipe left to remove."
+            rowV.setOnClickListener { showIconPicker(c, entry?.label ?: c.packageName) }
             orderList.addView(cell, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, orderRowH - dp(6f)).apply { topMargin = dp(6f) })
             attachDrag(handle, cell, i)
             attachSwipe(rowV, cell.getChildAt(0), i)
@@ -1155,6 +1163,8 @@ class MainActivity : Activity() {
                         tracker?.computeCurrentVelocity(1000)
                         val vx = tracker?.xVelocity ?: 0f
                         settle(v.translationX < -v.width * 0.4f || vx < -dp(1200f))
+                    } else if (Math.abs(e.rawX - downX) < slop && Math.abs(e.rawY - downY) < slop) {
+                        v.performClick()
                     }
                     tracker?.recycle(); tracker = null
                     v.parent.requestDisallowInterceptTouchEvent(false)
@@ -1208,6 +1218,408 @@ class MainActivity : Activity() {
         }
         renderOrder()
         renderAppsStrip()
+    }
+
+    // ------------------------------------------------------------ per-app icons
+
+    /** The app waiting for a picture from the photo picker. */
+    private var pendingIconApp: ComponentName? = null
+    private var iconSheet: android.app.Dialog? = null
+
+    /** A sheet at the bottom of the screen holding [content]; [tall] makes it fill most of the screen. */
+    private fun sheet(content: View, tall: Boolean = false): android.app.Dialog {
+        val d = android.app.Dialog(this)
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val frame = FrameLayout(this).apply {
+            setPadding(dp(16f), dp(16f), dp(16f), dp(24f))
+            background = GradientDrawable().apply {
+                val r = dp(28f).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                setColor(surface)
+            }
+            addView(content)
+        }
+        d.setContentView(frame)
+        d.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            val h = if (tall) (resources.displayMetrics.heightPixels * 0.85f).roundToInt() else ViewGroup.LayoutParams.WRAP_CONTENT
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, h)
+        }
+        return d
+    }
+
+    /** One choice in the icon picker: the icon in that style over a short name, ringed when chosen. */
+    private fun iconTile(c: ComponentName, style: String, label: String, on: Boolean, onPick: () -> Unit) =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(8f), 0, dp(8f))
+            background = ripple()
+            contentDescription = label + if (on) ", selected" else ""
+            setOnClickListener { onPick() }
+            val ring = FrameLayout(this@MainActivity).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    if (on) setStroke(dp(2f), accentLight)
+                }
+                setPadding(dp(5f), dp(5f), dp(5f), dp(5f))
+            }
+            val icon = ImageView(this@MainActivity)
+            ring.addView(icon, FrameLayout.LayoutParams(dp(48f), dp(48f)))
+            addView(ring, LinearLayout.LayoutParams(dp(58f), dp(58f)))
+            addView(text(label, 12f, if (on) fg else muted, Fonts.sans).apply {
+                gravity = Gravity.CENTER
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4f)
+            })
+            val size = dp(48f)
+            io.execute {
+                val bmp = Apps.iconInStyle(this@MainActivity, c, size, style)
+                runOnUiThread { icon.setImageBitmap(bmp) }
+            }
+        }
+
+    /** Lays [tiles] out [perRow] to a line. */
+    private fun tileGrid(tiles: List<View>, perRow: Int = 4) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        tiles.chunked(perRow).forEach { line ->
+            val r = row().apply { gravity = Gravity.TOP }
+            line.forEach { r.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
+            repeat(perRow - line.size) { r.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f)) }
+            addView(r)
+        }
+    }
+
+    /** Re-renders the open icon picker after a change; null while it's closed. */
+    private var iconPickerRender: (() -> Unit)? = null
+
+    /**
+     * Choose one app's icon (follow the bar's Icons setting, Nothing themed, the app's own, a pack,
+     * any pack icon or a picture) and how it's drawn: glyph, background, plate colour and size.
+     */
+    private fun showIconPicker(c: ComponentName, label: String) {
+        val packs = IconPacks.installed(this)
+        // "Nothing themed" chosen before styles existed becomes the same thing in the new form.
+        if (prefs.iconFor(c) == Prefs.ICONS_THEMED) {
+            prefs.setIconFor(c, Prefs.ICONS_ORIGINAL)
+            prefs.setLookFor(c, IconLook.THEMED)
+        }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(body)
+        }
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        page.addView(primaryButton("DONE") { iconSheet?.dismiss() }, lp(top = 12f, height = 48f))
+
+        fun render() {
+            body.removeAllViews()
+            val source = prefs.iconFor(c)
+            val look = if (source == null) null else prefs.lookFor(c) ?: IconLook.DEFAULT
+
+            body.addView(text("APP ICON", 18f, fg, Fonts.dot).apply {
+                letterSpacing = 0.12f
+                setPadding(dp(4f), 0, dp(4f), 0)
+            })
+
+            // Preview: the icon as the bar will draw it, over the wallpaper's colours.
+            val preview = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                background = wallpaperBackdrop()
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val big = ImageView(this)
+            preview.addView(big, LinearLayout.LayoutParams(dp(64f), dp(64f)))
+            preview.addView(text(label, 15f, Color.WHITE, Fonts.sans).apply {
+                gravity = Gravity.CENTER
+                isSingleLine = true
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10f)
+            })
+            body.addView(preview, lp(top = 12f, height = 150f))
+            val px = dp(64f)
+            io.execute {
+                val bmp = Apps.roundIcon(this, c, px)
+                runOnUiThread { big.setImageBitmap(bmp) }
+            }
+
+            // ---- Which icon ----
+            body.addView(sectionTitle("ICON").apply { setPadding(dp(4f), dp(20f), 0, dp(2f)) })
+            val globalName = when {
+                prefs.iconStyle == Prefs.ICONS_THEMED -> "Nothing themed"
+                prefs.iconStyle == Prefs.ICONS_ORIGINAL -> "Original"
+                else -> packs.firstOrNull { Prefs.ICONS_PACK_PREFIX + it.packageName == prefs.iconStyle }?.label ?: "Icon pack"
+            }
+            val themed = source == Prefs.ICONS_ORIGINAL && look == IconLook.THEMED
+            val tiles = mutableListOf<View>()
+            tiles.add(iconTile(c, prefs.iconStyle, "Same as bar\n($globalName)", source == null) { setAppIcon(c, null, null) })
+            tiles.add(iconTile(c, Prefs.ICONS_THEMED, "Nothing themed", themed) {
+                setAppIcon(c, Prefs.ICONS_ORIGINAL, IconLook.THEMED)
+            })
+            tiles.add(iconTile(c, Prefs.ICONS_ORIGINAL, "App's own", source == Prefs.ICONS_ORIGINAL && !themed) {
+                setAppIcon(c, Prefs.ICONS_ORIGINAL, if (look == null || look == IconLook.THEMED) IconLook.DEFAULT else look)
+            })
+            packs.forEach { p ->
+                val style = Prefs.ICONS_PACK_PREFIX + p.packageName
+                tiles.add(iconTile(c, style, p.label, source == style) { setAppIcon(c, style, look ?: IconLook.DEFAULT) })
+            }
+            // A pack icon or picture chosen earlier stays on offer.
+            if (source != null && (source.startsWith(Prefs.ICONS_PACK_ICON_PREFIX) || source.startsWith(Prefs.ICONS_IMAGE_PREFIX))) {
+                val what = if (source.startsWith(Prefs.ICONS_IMAGE_PREFIX)) "Your picture" else "Chosen icon"
+                tiles.add(iconTile(c, source, what, true) {})
+            }
+            body.addView(tileGrid(tiles), lp(top = 8f))
+            val actions = row().apply { setPadding(dp(4f), 0, 0, 0) }
+            packs.forEach { p ->
+                actions.addView(smallButton("Browse ${p.label}") { showPackBrowser(c, p) },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8f) })
+            }
+            actions.addView(smallButton("Use a picture") { pickPicture(c) })
+            body.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(actions)
+            }, lp(top = 8f))
+
+            // ---- How it's drawn (only for an icon of its own) ----
+            if (source == null || look == null) return
+            fun set(l: IconLook) = setAppIcon(c, source, l)
+            body.addView(sectionTitle("STYLE").apply { setPadding(dp(4f), dp(20f), 0, dp(2f)) })
+
+            val glyphCard = card()
+            glyphCard.addView(described("Glyph", Segmented(
+                options = { listOf(IconLook.GLYPH_WHITE to "White", IconLook.GLYPH_BLACK to "Black", IconLook.GLYPH_ORIGINAL to "Original") },
+                selected = { look.glyph },
+                pick = { set(look.copy(glyph = it)) },
+            ).view, when (look.glyph) {
+                IconLook.GLYPH_WHITE -> "Plain white glyph"
+                IconLook.GLYPH_BLACK -> "Plain black glyph"
+                else -> "The icon in its own colours"
+            }))
+            body.addView(glyphCard, lp(top = 8f))
+
+            val bgCard = card()
+            bgCard.addView(described("Background", Segmented(
+                options = {
+                    listOf(IconLook.BG_NONE to "None", IconLook.BG_GLASS to "Glass", IconLook.BG_SOLID to "Solid", IconLook.BG_BLUR to "Blur")
+                },
+                selected = { look.background },
+                pick = { set(look.copy(background = it)) },
+                fitUpTo = 4,
+            ).view, when (look.background) {
+                IconLook.BG_GLASS -> "A see-through plate"
+                IconLook.BG_SOLID -> "A plain plate, like your stock icons"
+                IconLook.BG_BLUR -> "A soft blur of the icon's own colours"
+                else -> "Just the icon"
+            }))
+            if (look.usesPlate) {
+                bgCard.addView(divider())
+                val swatches = row()
+                IconLook.PLATES.forEach { (key, name) ->
+                    val on = key == look.plate
+                    swatches.addView(FrameLayout(this).apply {
+                        contentDescription = "$name plate" + if (on) ", selected" else ""
+                        background = ripple(round = true)
+                        setOnClickListener { set(look.copy(plate = key)) }
+                        addView(Swatch(this@MainActivity, IconLook.plateColour(this@MainActivity, key), on),
+                            FrameLayout.LayoutParams(dp(44f), dp(44f), Gravity.CENTER))
+                    }, LinearLayout.LayoutParams(dp(56f), dp(48f)))
+                }
+                bgCard.addView(described("Plate colour", swatches,
+                    IconLook.PLATES.firstOrNull { it.first == look.plate }?.second.orEmpty()))
+            }
+            body.addView(bgCard, lp(top = 8f))
+
+            val sizeCard = card()
+            sizeCard.addView(block("Size", null, Segmented(
+                options = { listOf(IconLook.SIZE_SMALL to "Small", IconLook.SIZE_MEDIUM to "Medium", IconLook.SIZE_LARGE to "Large") },
+                selected = { look.size },
+                pick = { set(look.copy(size = it)) },
+            ).view))
+            body.addView(sizeCard, lp(top = 8f))
+        }
+
+        iconSheet?.dismiss()
+        iconPickerRender = {
+            // Keep the scroll position while the sheet is rebuilt.
+            val y = scroll.scrollY
+            render()
+            scroll.post { scroll.scrollTo(0, y) }
+        }
+        render()
+        iconSheet = sheet(page, tall = true).also {
+            it.setOnDismissListener { iconPickerRender = null; iconSheet = null }
+            it.show()
+        }
+    }
+
+    /** Like [block], with a line of explanation under the control. */
+    private fun described(title: String, control: View, sub: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(14f), 0, dp(16f))
+        addView(text(title, 16f, fg, Fonts.sans))
+        addView(control, lp(top = 12f))
+        addView(text(sub, 13f, muted, Fonts.sans), lp(top = 10f))
+    }
+
+    /** Every icon in [pack], searchable by name; tapping one gives it to [c]. */
+    private fun showPackBrowser(c: ComponentName, pack: IconPacks.Pack) {
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(text(pack.label.uppercase(), 18f, fg, Fonts.dot).apply {
+            letterSpacing = 0.12f
+            isSingleLine = true
+            setPadding(dp(4f), 0, dp(4f), 0)
+        })
+        val count = text("Loading icons…", 13f, muted, Fonts.sans).apply { setPadding(dp(4f), 0, dp(4f), 0) }
+        body.addView(count, lp(top = 4f))
+        val search = EditText(this).apply {
+            hint = "Search icons"
+            setHintTextColor(faint)
+            setTextColor(fg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Fonts.sans
+            isSingleLine = true
+            setPadding(dp(18f), 0, dp(18f), 0)
+            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(sunken) }
+        }
+        body.addView(search, lp(top = 12f, height = 48f))
+
+        var names = emptyList<String>()
+        var shownNames = emptyList<String>()
+        val size = dp(48f)
+        val dialogRef = arrayOfNulls<android.app.Dialog>(1)
+        val grid = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+            override fun getItemCount() = shownNames.size
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+                val v = ImageView(this@MainActivity).apply {
+                    setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+                    background = ripple(round = true)
+                    layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64f))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                return object : RecyclerView.ViewHolder(v) {}
+            }
+            override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+                val v = holder.itemView as ImageView
+                val name = shownNames[position]
+                val style = Prefs.ICONS_PACK_ICON_PREFIX + pack.packageName + ":" + name
+                v.tag = style
+                v.setImageDrawable(null)
+                v.contentDescription = name.replace('_', ' ')
+                v.setOnClickListener {
+                    setAppIcon(c, style, prefs.lookFor(c) ?: IconLook.DEFAULT)
+                    dialogRef[0]?.dismiss()
+                }
+                io.execute {
+                    val bmp = Apps.iconInStyle(this@MainActivity, c, size, style)
+                    runOnUiThread { if (v.tag == style) v.setImageBitmap(bmp) }
+                }
+            }
+        }
+        body.addView(RecyclerView(this).apply {
+            layoutManager = androidx.recyclerview.widget.GridLayoutManager(this@MainActivity, 5)
+            adapter = grid
+            itemAnimator = null
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8f) })
+
+        @android.annotation.SuppressLint("NotifyDataSetChanged")
+        fun show(q: String) {
+            val query = q.trim().replace(' ', '_')
+            shownNames = if (query.isEmpty()) names else names.filter { it.contains(query, ignoreCase = true) }
+            count.text = if (shownNames.size == 1) "1 icon" else "${shownNames.size} icons"
+            grid.notifyDataSetChanged()
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) = show(s?.toString().orEmpty())
+        })
+        io.execute {
+            val list = IconPacks.allIcons(this, pack.packageName)
+            runOnUiThread { names = list; show(search.text.toString()) }
+        }
+        dialogRef[0] = sheet(body, tall = true).also {
+            it.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            it.show()
+        }
+    }
+
+    private fun pickPicture(c: ComponentName) {
+        pendingIconApp = c
+        val intent = if (Build.VERSION.SDK_INT >= 33) Intent(android.provider.MediaStore.ACTION_PICK_IMAGES)
+        else Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+        try {
+            startActivityForResult(intent, REQ_ICON_PICTURE)
+        } catch (_: Exception) {
+            android.widget.Toast.makeText(this, "No app to pick a picture with", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Deprecated("Activity result API; fine for this plain Activity.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_ICON_PICTURE) return
+        val c = pendingIconApp ?: return
+        pendingIconApp = null
+        val uri = data?.data ?: return
+        if (resultCode != RESULT_OK) return
+        io.execute {
+            val name = try { savePicture(c, uri) } catch (e: Exception) {
+                android.util.Log.w("Cameo", "could not use picture for $c", e); null
+            }
+            runOnUiThread {
+                if (name == null) {
+                    android.widget.Toast.makeText(this, "Couldn't use that picture", android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    setAppIcon(c, Prefs.ICONS_IMAGE_PREFIX + name, prefs.lookFor(c) ?: IconLook.DEFAULT)
+                }
+            }
+        }
+    }
+
+    /** Crops the picture to a centred square, saves it at icon size and returns its file name. */
+    private fun savePicture(c: ComponentName, uri: Uri): String {
+        val src = android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(contentResolver, uri)) { dec, info, _ ->
+            dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > 1024) dec.setTargetSampleSize(longest / 1024)
+        }
+        val side = minOf(src.width, src.height)
+        val out = android.graphics.Bitmap.createBitmap(ICON_PICTURE_PX, ICON_PICTURE_PX, android.graphics.Bitmap.Config.ARGB_8888)
+        Canvas(out).drawBitmap(
+            src,
+            android.graphics.Rect((src.width - side) / 2, (src.height - side) / 2, (src.width + side) / 2, (src.height + side) / 2),
+            android.graphics.Rect(0, 0, ICON_PICTURE_PX, ICON_PICTURE_PX),
+            Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG),
+        )
+        val name = c.packageName.replace(Regex("[^A-Za-z0-9._]"), "_") + "_" + System.currentTimeMillis() + ".png"
+        java.io.File(Apps.customIconDir(this), name).outputStream().use { out.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        return name
+    }
+
+    /**
+     * Give [c] its own icon drawn in [look] (null style: follow the bar's Icons setting) and show it
+     * everywhere, the open icon picker included.
+     */
+    private fun setAppIcon(c: ComponentName, style: String?, look: IconLook?) {
+        val old = prefs.iconFor(c)
+        if (old != style && old != null && old.startsWith(Prefs.ICONS_IMAGE_PREFIX)) {
+            java.io.File(Apps.customIconDir(this), old.removePrefix(Prefs.ICONS_IMAGE_PREFIX)).delete()
+        }
+        prefs.setIconFor(c, style)
+        prefs.setLookFor(c, if (style == null) null else look)
+        iconPickerRender?.invoke()
+        renderOrder()
+        renderAppsStrip()
+        adapter.notifyItemRangeChanged(1, shown.size)
+        applyToBar()
     }
 
     // ------------------------------------------------------------ system actions
