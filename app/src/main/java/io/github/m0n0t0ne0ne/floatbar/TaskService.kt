@@ -207,23 +207,36 @@ class TaskService : ITaskService.Stub() {
         val t = Thread {
             // Poll the log ~8 times a second: a streaming logcat pipe is block-buffered.
             val re = Regex("""^(\d\d-\d\d \d\d:\d\d:\d\d\.\d+).*(showAsFloatingIcon\(\): getTask|tryExitPopUpView task)=Task\{\w+ #(\d+)""")
-            var since = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+            val fmt = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+            var since = fmt.format(java.util.Date())
             val seen = LinkedHashSet<String>()
             val minimised = HashMap<Int, Long>() // task id -> when it was turned into a bubble
             try {
                 while (guardThread === Thread.currentThread()) {
+                    // Nothing pops up while the screen is off: don't keep forking logcat (this
+                    // process is exempt from Doze, so the loop would run all night).
+                    if (!screenOn()) {
+                        Thread.sleep(2000)
+                        since = fmt.format(java.util.Date())
+                        continue
+                    }
+                    val pollStart = System.currentTimeMillis()
                     val p = Runtime.getRuntime().exec(
                         arrayOf("logcat", "-d", "-v", "time", "-T", since, "-s",
                             "FloatingViewLayerController:D", "NtPopUpViewImpl:D")
                     )
                     val lines = BufferedReader(InputStreamReader(p.inputStream)).readLines()
                     p.waitFor()
+                    // Move "since" forward every poll, not only when a line matches: otherwise
+                    // logd rescans everything since the last pop-up event, a window that keeps
+                    // growing. Overlap by a second so nothing written mid-poll is missed; "seen"
+                    // drops the repeats.
+                    since = fmt.format(java.util.Date(pollStart - 1000))
                     val toFull = LinkedHashSet<Int>()
                     val exited = LinkedHashSet<Int>()
                     for (line in lines) {
                         val m = re.find(line) ?: continue
-                        since = m.groupValues[1]
-                        if (!seen.add(line)) continue // -T repeats the line at "since"
+                        if (!seen.add(line)) continue // overlapping polls repeat lines
                         if (seen.size > 200) seen.remove(seen.first())
                         val id = m.groupValues[3].toIntOrNull() ?: continue
                         if (m.groupValues[2].startsWith("showAsFloatingIcon")) {
@@ -261,6 +274,25 @@ class TaskService : ITaskService.Stub() {
         guardThread = t
         t.isDaemon = true
         t.start()
+    }
+
+    private val power: Any? by lazy {
+        try {
+            val binder = Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String::class.java).invoke(null, "power")
+            Class.forName("android.os.IPowerManager\$Stub")
+                .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+        } catch (e: Throwable) {
+            Log.w(TAG, "power service", e)
+            null
+        }
+    }
+
+    /** True while the screen is on (or if we can't tell). */
+    private fun screenOn(): Boolean = try {
+        power?.let { method(it, "isInteractive", 0).invoke(it) as Boolean } ?: true
+    } catch (_: Throwable) {
+        true
     }
 
     companion object {
