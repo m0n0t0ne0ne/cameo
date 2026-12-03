@@ -2,10 +2,41 @@ package io.github.m0n0t0ne0ne.floatbar
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.SharedPreferences
 
-/** Everything the bar remembers between runs. */
-class Prefs(context: Context) {
-    private val sp = context.getSharedPreferences("floatbar", Context.MODE_PRIVATE)
+/**
+ * Everything the bar remembers between runs. With [draft], a separate copy the settings screen edits
+ * and previews; nothing in it reaches the bar until Apply copies it over ([copyFrom]).
+ */
+class Prefs(context: Context, draft: Boolean = false) {
+    private val sp = context.getSharedPreferences(if (draft) "floatbar_draft" else "floatbar", Context.MODE_PRIVATE)
+
+    /** Calls [listener] on every change, until [unlisten]. The caller must hold on to it. */
+    fun listen(listener: SharedPreferences.OnSharedPreferenceChangeListener) = sp.registerOnSharedPreferenceChangeListener(listener)
+
+    fun unlisten(listener: SharedPreferences.OnSharedPreferenceChangeListener) = sp.unregisterOnSharedPreferenceChangeListener(listener)
+
+    /** Take over [other]'s values for [keys] (LOOK_KEYS, APP_KEYS). */
+    fun copyFrom(other: Prefs, keys: List<String>) {
+        val from = other.sp.all
+        sp.edit().apply {
+            for (k in keys) when (val v = from[k]) {
+                null -> remove(k)
+                is Boolean -> putBoolean(k, v)
+                is Float -> putFloat(k, v)
+                is Int -> putInt(k, v)
+                is String -> putString(k, v)
+                is Set<*> -> putStringSet(k, v.filterIsInstance<String>().toSet())
+                else -> error("unexpected value for $k")
+            }
+        }.apply()
+    }
+
+    fun differsFrom(other: Prefs, keys: List<String>): Boolean {
+        val a = sp.all
+        val b = other.sp.all
+        return keys.any { a[it] != b[it] }
+    }
 
     var apps: List<ComponentName>
         get() = (sp.getString(KEY_APPS, "") ?: "")
@@ -24,6 +55,16 @@ class Prefs(context: Context) {
     var centerYFraction: Float
         get() = sp.getFloat(KEY_Y, 0.42f)
         set(value) = sp.edit().putFloat(KEY_Y, value.coerceIn(0f, 1f)).apply()
+
+    /** [centerYFraction] counts from the top of the screen; it used to count from below the status bar. */
+    var measuredFromTop: Boolean
+        get() = sp.getBoolean(KEY_FROM_TOP, false)
+        set(value) = sp.edit().putBoolean(KEY_FROM_TOP, value).apply()
+
+    /** The bar can't be dragged to another place. */
+    var positionLocked: Boolean
+        get() = sp.getBoolean(KEY_LOCKED, false)
+        set(value) = sp.edit().putBoolean(KEY_LOCKED, value).apply()
 
     var barEnabled: Boolean
         get() = sp.getBoolean(KEY_ENABLED, true)
@@ -44,12 +85,39 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_HORIZONTAL, false)
         set(value) = sp.edit().putBoolean(KEY_HORIZONTAL, value).apply()
 
-    /** With more apps than this the open dock holds two lines; LINE_BREAK_NEVER keeps it to one. */
-    var lineBreakAfter: Int
-        get() = sp.getInt(KEY_LINE_BREAK, LINE_BREAK_NEVER).let {
-            if (it == LINE_BREAK_NEVER) it else it.coerceIn(MIN_LINE_BREAK, MAX_LINE_BREAK)
+    /** The open dock holds two lines of icons: the apps in [secondRow] on the second, the rest on the first. */
+    var twoRows: Boolean
+        get() = sp.getBoolean(KEY_TWO_ROWS, false)
+        set(value) = sp.edit().putBoolean(KEY_TWO_ROWS, value).apply()
+
+    var secondRow: Set<ComponentName>
+        get() = (sp.getStringSet(KEY_SECOND_ROW, emptySet()) ?: emptySet())
+            .mapNotNull { ComponentName.unflattenFromString(it) }.toSet()
+        set(value) = sp.edit().putStringSet(KEY_SECOND_ROW, value.map { it.flattenToString() }.toSet()).apply()
+
+    /** [apps] as the dock's first and second line, each starting next to the settings button. */
+    fun rows(): Pair<List<ComponentName>, List<ComponentName>> {
+        if (!twoRows) return apps to emptyList()
+        val second = secondRow
+        return apps.partition { it !in second }
+    }
+
+    /**
+     * One-time: the second line used to start by itself after a number of apps, filled in pairs
+     * across the dock. Keep every app where it was.
+     */
+    fun migrateRows() {
+        if (sp.contains(KEY_TWO_ROWS)) return
+        val after = sp.getInt("line_break_after", 0)
+        val list = apps
+        val two = after != 0 && list.size > after
+        if (two) {
+            val (first, second) = list.withIndex().partition { it.index % 2 == 0 }
+            apps = (first + second).map { it.value }
+            secondRow = second.map { it.value }.toSet()
         }
-        set(value) = sp.edit().putInt(KEY_LINE_BREAK, value).apply()
+        twoRows = two
+    }
 
     /** One of the BAR_* presets. */
     var barColorPreset: String
@@ -111,7 +179,7 @@ class Prefs(context: Context) {
         icons.edit().apply { if (look == null) remove(key) else putString(key, look.encode()) }.apply()
     }
 
-    private val icons =context.getSharedPreferences("floatbar_icons", Context.MODE_PRIVATE)
+    private val icons = context.getSharedPreferences("floatbar_icons", Context.MODE_PRIVATE)
 
     var running: Set<String>
         get() = sp.getStringSet(KEY_RUNNING, emptySet()) ?: emptySet()
@@ -129,11 +197,6 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_ASKED_NOTIF, value).apply()
 
     companion object {
-        /** Choices for when the dock starts a second line: after 2 to 12 apps, or never. */
-        const val MIN_LINE_BREAK = 2
-        const val MAX_LINE_BREAK = 12
-        const val LINE_BREAK_NEVER = 0
-
         const val BAR_BLACK = "black"
         const val BAR_GRAPHITE = "graphite"
         const val BAR_WHITE = "white"
@@ -154,7 +217,10 @@ class Prefs(context: Context) {
         private const val KEY_BAR_OPACITY = "bar_opacity"
         private const val KEY_BAR_SHAPE = "bar_shape"
         private const val KEY_HORIZONTAL = "open_horizontal"
-        private const val KEY_LINE_BREAK = "line_break_after"
+        private const val KEY_TWO_ROWS = "two_rows"
+        private const val KEY_SECOND_ROW = "second_row"
+        private const val KEY_FROM_TOP = "center_y_from_top"
+        private const val KEY_LOCKED = "position_locked"
         private const val KEY_WALLPAPER_TONE = "wallpaper_tone"
         private const val KEY_BAR_OUTLINE = "bar_outline"
         private const val KEY_DOT_COLOR = "dot_color"
@@ -168,5 +234,12 @@ class Prefs(context: Context) {
         private const val KEY_POPUP = "open_as_popup"
         private const val KEY_LONG_PRESS_OTHER = "long_press_other_way"
         private const val KEY_ASKED_NOTIF = "asked_notif"
+
+        /** What the settings page's Apply brings to the bar, and what the apps page's does. */
+        val LOOK_KEYS = listOf(
+            KEY_BAR_COLOR, KEY_BAR_OPACITY, KEY_BAR_SHAPE, KEY_HORIZONTAL, KEY_WALLPAPER_TONE, KEY_BAR_OUTLINE,
+            KEY_DOT_COLOR, KEY_DOT_WALLPAPER_TONE, KEY_ICONS, KEY_POPUP, KEY_LONG_PRESS_OTHER,
+        )
+        val APP_KEYS = listOf(KEY_APPS, KEY_TWO_ROWS, KEY_SECOND_ROW)
     }
 }

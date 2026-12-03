@@ -61,17 +61,43 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         if (!attached) return
         // Graphite and the wallpaper colours come from the system theme, which may have changed.
         bar.style = BarStyle.from(ctx, prefs)
+        bar.apps = icons()
         relayout()
+    }
+
+    /** Move to the place in [prefs], which the settings screen's position tool changes. */
+    private fun reposition() {
+        if (!attached || bar.dragging) return
+        // Finish any opening or closing at once, rather than stopping it halfway.
+        animator?.cancel()
+        bar.progress = if (expanded) 1f else 0f
+        relayout()
+    }
+
+    /**
+     * The part of the screen the position tool's arrows keep clear of: the closed bar, or the open
+     * dock. A row dock counts as open either way, as it opens around the bar.
+     */
+    private fun footprint(): Footprint {
+        val s = screen()
+        val cTop = collapsedTop(s)
+        val cBottom = cTop + bar.collapsedH
+        if (!bar.horizontal && !expanded) return Footprint(cTop, cBottom, 0f)
+        val eTop = expandedTop(s)
+        val width = if (bar.horizontal) 0f else bar.openW(apps.size)
+        return Footprint(minOf(cTop, eTop), maxOf(cBottom, eTop + bar.openH(apps.size)), width)
     }
 
     /** A new wallpaper brings new colours: recolour the bar when it uses them. */
     private val wallpaperListener = android.app.WallpaperManager.OnColorsChangedListener { _, which ->
         if (attached && which and android.app.WallpaperManager.FLAG_SYSTEM != 0) {
             bar.style = BarStyle.from(ctx, prefs)
+            bar.apps = icons()
         }
     }
 
     fun destroy() {
+        if (current === this) current = null
         animator?.cancel()
         snapWorker.shutdown()
         try {
@@ -86,15 +112,21 @@ class BarController(private val ctx: Context, private val windowType: Int) {
     // ------------------------------------------------------------------ apps
 
     private fun loadApps() {
-        apps = prefs.apps.filter { Apps.exists(ctx, it) }
-        val size = bar.dp(BarView.ICON).roundToInt()
+        val (first, second) = prefs.rows().let { (a, b) ->
+            a.filter { Apps.exists(ctx, it) } to b.filter { Apps.exists(ctx, it) }
+        }
+        apps = first + second
         bar.shape = prefs.barShape
         bar.horizontal = prefs.openHorizontal
-        bar.lineBreakAfter = prefs.lineBreakAfter
+        bar.firstLine = first.size
         bar.style = BarStyle.from(ctx, prefs)
-        bar.apps = apps.map { Apps.roundIcon(ctx, it, size, prefs.iconStyle) }
+        bar.apps = icons()
         Shiz.setManagedPackages(apps.map { it.packageName })
         refreshRunning()
+    }
+
+    private fun icons() = bar.dp(BarView.ICON).roundToInt().let { size ->
+        apps.map { Apps.roundIcon(ctx, it, size, prefs.iconStyle) }
     }
 
     private fun refreshRunning() {
@@ -203,6 +235,7 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         layoutOpen()
         bar.scroll = 0f
         animate(1f)
+        placing?.invoke()
     }
 
     private fun collapseInstantly() {
@@ -216,6 +249,7 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         if (!expanded) return
         expanded = false
         animate(0f) { layoutCollapsed() }
+        placing?.invoke()
     }
 
     private fun animate(target: Float, end: (() -> Unit)? = null) {
@@ -242,14 +276,21 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         val slop = bar.dp(4f)
         bar.setOnTouchListener { _, e ->
             if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                // The position tool's arrows move the open dock too.
+                if (placing != null) return@setOnTouchListener true
                 // Ignore stray outside events that arrive while the dock is still opening.
                 if (SystemClock.uptimeMillis() - expandedAt > 400) collapse()
                 return@setOnTouchListener true
             }
             if (expanded) {
-                handleDockTouch(e)
+                // While it's being placed, a tap on the dock only closes it.
+                if (placing == null) handleDockTouch(e)
+                else if (e.actionMasked == MotionEvent.ACTION_DOWN) collapse()
                 return@setOnTouchListener true
             }
+            // The rest of a press on the open dock, which closed under the finger (a long press that
+            // opened a pop-up). Taken for a drag, it moved the bar.
+            if (!pressedClosed && e.actionMasked != MotionEvent.ACTION_DOWN) return@setOnTouchListener true
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     animator?.cancel()
@@ -261,6 +302,11 @@ class BarController(private val ctx: Context, private val windowType: Int) {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downRawX
                     val dy = e.rawY - downRawY
+                    if (prefs.positionLocked && !bar.dragging) {
+                        // Locked in place: a press that slides well off the bar is no longer a tap.
+                        if (abs(dx) > 6 * slop || abs(dy) > 6 * slop) pressedClosed = false
+                        return@setOnTouchListener true
+                    }
                     if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
                         moved = true
                         startDrag()
@@ -479,9 +525,28 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         }
     }
 
+    /**
+     * One-time: Android used to push the bar down by the status bar, so its saved place was off by
+     * that much. See where it really is, save that, and stop the pushing; the bar stays put.
+     */
+    private fun measureFromTop() {
+        bar.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                bar.viewTreeObserver.removeOnPreDrawListener(this)
+                val pushed = IntArray(2).also { bar.getLocationOnScreen(it) }[1] - params.y
+                prefs.centerYFraction += pushed.toFloat() / screen().h
+                prefs.measuredFromTop = true
+                params.fitInsetsTypes = 0
+                bar.post { relayout() }
+                return true
+            }
+        })
+    }
+
     // Last, so every property above is initialised before the window goes up.
     init {
         prefs.migrateGraphiteOpacity()
+        prefs.migrateRows()
         Shiz.init(ctx)
         Shiz.connectIfAllowed()
         // Use the app's dark theme for the overlay. With the service's default (light) theme the
@@ -501,6 +566,8 @@ class BarController(private val ctx: Context, private val windowType: Int) {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             title = "Cameo"
             windowAnimations = 0
+            // Place the window by the whole screen, not by what the system bars leave of it.
+            if (prefs.measuredFromTop) fitInsetsTypes = 0
         }
         disableMoveAnimation(params)
         try {
@@ -516,5 +583,32 @@ class BarController(private val ctx: Context, private val windowType: Int) {
         } catch (_: Exception) {
             false
         }
+        if (attached) {
+            current = this
+            if (!prefs.measuredFromTop) measureFromTop()
+        }
+    }
+
+    companion object {
+        /** The bar on screen, whichever service hosts it. Main thread only. */
+        @SuppressLint("StaticFieldLeak") // cleared in destroy()
+        private var current: BarController? = null
+
+        fun reposition() {
+            current?.reposition()
+        }
+
+        /** Top and bottom on screen; [width] is how far an open column reaches in from the edge, else 0. */
+        class Footprint(val top: Float, val bottom: Float, val width: Float)
+
+        /** Where the bar is, or null if it isn't showing. */
+        fun footprint() = current?.footprint()
+
+        /** Set while the position tool is open; called when the dock opens or closes. */
+        var placing: (() -> Unit)? = null
+            set(value) {
+                field = value
+                if (value == null) current?.collapse()
+            }
     }
 }

@@ -23,6 +23,7 @@ class TaskService : ITaskService.Stub() {
     private val tokenClass by lazy { Class.forName("android.window.WindowContainerToken") }
 
     @Volatile private var guardThread: Thread? = null
+    @Volatile private var guardLog: Process? = null
 
     override fun destroy() {
         setBubbleGuard(false)
@@ -193,82 +194,29 @@ class TaskService : ITaskService.Stub() {
     }
 
     /**
-     * Watches Nothing's pop-up log for the apps on the bar:
-     *  - minimise ("showAsFloatingIcon"): clear the bubble and open the app full screen instead;
-     *  - close ("tryExitPopUpView" without a bubble): if the app ended up hidden in the background,
-     *    remove its task so it's really closed. If it went full screen (still visible), leave it.
+     * Watches Nothing's pop-up log for the apps on the bar. Minimising one ("showAsFloatingIcon")
+     * clears the bubble and opens the app full screen instead. The pop-up's close button is left
+     * alone: Nothing already sends the app to the background, and tapping it in the bar brings it
+     * back where it left off. Long-press in the bar closes an app for real.
+     *
+     * One logcat streams the lines, so this sleeps until there is one: no polling.
      */
     override fun setBubbleGuard(on: Boolean) {
         if (!on) {
             guardThread = null
+            guardLog?.destroy()
             return
         }
         if (guardThread != null) return
         val t = Thread {
-            // Poll the log ~8 times a second: a streaming logcat pipe is block-buffered.
-            val re = Regex("""^(\d\d-\d\d \d\d:\d\d:\d\d\.\d+).*(showAsFloatingIcon\(\): getTask|tryExitPopUpView task)=Task\{\w+ #(\d+)""")
-            val fmt = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
-            var since = fmt.format(java.util.Date())
-            val seen = LinkedHashSet<String>()
-            val minimised = HashMap<Int, Long>() // task id -> when it was turned into a bubble
-            try {
-                while (guardThread === Thread.currentThread()) {
-                    // Nothing pops up while the screen is off: don't keep forking logcat (this
-                    // process is exempt from Doze, so the loop would run all night).
-                    if (!screenOn()) {
-                        Thread.sleep(2000)
-                        since = fmt.format(java.util.Date())
-                        continue
-                    }
-                    val pollStart = System.currentTimeMillis()
-                    val p = Runtime.getRuntime().exec(
-                        arrayOf("logcat", "-d", "-v", "time", "-T", since, "-s",
-                            "FloatingViewLayerController:D", "NtPopUpViewImpl:D")
-                    )
-                    val lines = BufferedReader(InputStreamReader(p.inputStream)).readLines()
-                    p.waitFor()
-                    // Move "since" forward every poll, not only when a line matches: otherwise
-                    // logd rescans everything since the last pop-up event, a window that keeps
-                    // growing. Overlap by a second so nothing written mid-poll is missed; "seen"
-                    // drops the repeats.
-                    since = fmt.format(java.util.Date(pollStart - 1000))
-                    val toFull = LinkedHashSet<Int>()
-                    val exited = LinkedHashSet<Int>()
-                    for (line in lines) {
-                        val m = re.find(line) ?: continue
-                        if (!seen.add(line)) continue // overlapping polls repeat lines
-                        if (seen.size > 200) seen.remove(seen.first())
-                        val id = m.groupValues[3].toIntOrNull() ?: continue
-                        if (m.groupValues[2].startsWith("showAsFloatingIcon")) {
-                            toFull += id
-                            minimised[id] = System.currentTimeMillis()
-                        } else {
-                            exited += id
-                        }
-                    }
-                    val now = System.currentTimeMillis()
-                    minimised.entries.removeAll { now - it.value > 5000 }
-                    // Minimise -> full screen straight away, before Nothing's bubble animation gets far.
-                    if (toFull.isNotEmpty()) {
-                        val tasks = tasks()
-                        for (id in toFull) {
-                            val task = tasks.firstOrNull { it.id == id } ?: continue
-                            if (task.pkg !in managed) continue
-                            // Clear the bubble and park the task at the back first. Bringing it
-                            // forward while Nothing's minimise animation is still running left the
-                            // app drawn at pop-up size on a black screen.
-                            unbubble(id)
-                            Thread.sleep(250)
-                            restore(id, WINDOWING_MODE_FULLSCREEN)
-                        }
-                    }
-                    // The pop-up's close button (tryExitPopUpView without a bubble) is left alone:
-                    // Nothing already sends the app to the background, and tapping it in the bar
-                    // brings it back where it left off. Long-press in the bar closes an app for real.
-                    Thread.sleep(120)
+            while (guardThread === Thread.currentThread()) {
+                try {
+                    watchPopUps()
+                } catch (e: Throwable) {
+                    if (guardThread === Thread.currentThread()) Log.w(TAG, "guard", e)
                 }
-            } catch (e: Throwable) {
-                Log.w(TAG, "guard stopped", e)
+                // Only gets here when logcat ended by itself (the log service restarted).
+                if (guardThread === Thread.currentThread()) Thread.sleep(10_000)
             }
         }
         guardThread = t
@@ -276,23 +224,40 @@ class TaskService : ITaskService.Stub() {
         t.start()
     }
 
-    private val power: Any? by lazy {
+    /** Handles pop-up log lines until logcat ends. */
+    private fun watchPopUps() {
+        val re = Regex("""showAsFloatingIcon\(\): getTask=Task\{\w+ #(\d+)""")
+        val now = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+        val p = Runtime.getRuntime().exec(
+            arrayOf("logcat", "-v", "time", "-T", now, "-s", "FloatingViewLayerController:D", "NtPopUpViewImpl:D")
+        )
+        guardLog = p
         try {
-            val binder = Class.forName("android.os.ServiceManager")
-                .getMethod("getService", String::class.java).invoke(null, "power")
-            Class.forName("android.os.IPowerManager\$Stub")
-                .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
-        } catch (e: Throwable) {
-            Log.w(TAG, "power service", e)
-            null
+            var lastId = -1
+            var lastAt = 0L
+            BufferedReader(InputStreamReader(p.inputStream)).forEachLine { line ->
+                val id = re.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: return@forEachLine
+                // Nothing can log one minimise more than once.
+                val at = android.os.SystemClock.uptimeMillis()
+                if (id == lastId && at - lastAt < 1000) return@forEachLine
+                lastId = id
+                lastAt = at
+                toFullScreen(id)
+            }
+        } finally {
+            p.destroy()
         }
     }
 
-    /** True while the screen is on (or if we can't tell). */
-    private fun screenOn(): Boolean = try {
-        power?.let { method(it, "isInteractive", 0).invoke(it) as Boolean } ?: true
-    } catch (_: Throwable) {
-        true
+    private fun toFullScreen(id: Int) {
+        val task = tasks().firstOrNull { it.id == id } ?: return
+        if (task.pkg !in managed) return
+        // Clear the bubble and park the task at the back first. Bringing it forward while Nothing's
+        // minimise animation is still running left the app drawn at pop-up size on a black screen.
+        Thread.sleep(100)
+        unbubble(id)
+        Thread.sleep(250)
+        restore(id, WINDOWING_MODE_FULLSCREEN)
     }
 
     companion object {

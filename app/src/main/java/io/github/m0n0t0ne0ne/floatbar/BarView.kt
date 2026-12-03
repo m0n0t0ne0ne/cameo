@@ -25,9 +25,8 @@ import android.view.View
  * app icon at the top, every circle concentric with the capsule's rounded ends.
  *
  * Any number of 44dp round app icons follow the settings control; the dock scrolls if the screen
- * is too short. With more than [lineBreakAfter] apps the dock holds two lines of icons, filled in
- * pairs across it, an odd last icon centred; the Capsule's settings button then becomes a pill
- * across both lines. With [horizontal] the dock opens as a row instead, growing in from the screen edge,
+ * is too short. With more than [firstLine] apps the dock holds two lines of icons, each starting
+ * next to the settings control; the Capsule's settings button then becomes a pill across both lines. With [horizontal] the dock opens as a row instead, growing in from the screen edge,
  * and scrolls sideways. While dragged, Meniscus and Capsule let go of the edge as a free pill.
  */
 class BarView(context: Context) : View(context) {
@@ -49,18 +48,18 @@ class BarView(context: Context) : View(context) {
     }
     val collapsedH get() = dp(69f)
 
-    /** More than this many apps and the open dock holds two lines of icons. */
-    var lineBreakAfter = Prefs.LINE_BREAK_NEVER
+    /** How many apps are on the first line; any after those are on the second. */
+    var firstLine = Int.MAX_VALUE
         set(value) { field = value; invalidate() }
 
     /** Whether a dock with [n] apps uses two lines. */
-    fun twoLines(n: Int = apps.size) = lineBreakAfter != Prefs.LINE_BREAK_NEVER && n > lineBreakAfter
+    fun twoLines(n: Int = apps.size) = firstLine in 1 until n
 
     /** Extra thickness the second line adds. */
     private fun extraLine(n: Int) = if (twoLines(n)) dp(ICON + ICON_GAP) else 0f
 
-    /** Icon slots along the dock: one per app, or one per pair on two lines. */
-    private fun steps(n: Int) = if (twoLines(n)) (n + 1) / 2 else n
+    /** Icon slots along the dock: as many as the longer line has apps. */
+    private fun steps(n: Int) = if (twoLines(n)) maxOf(firstLine, n - firstLine) else n
 
     /** Width of the open column with [n] apps. */
     fun expandedW(n: Int) = extraLine(n) +
@@ -213,16 +212,15 @@ class BarView(context: Context) : View(context) {
     private val iconsStart get() = leadInset + dp(settingsLen() + settingsGap)
 
     /** Where app [i] starts along the dock (before scrolling). */
-    private fun iconAlong(i: Int) = iconsStart + (if (twoLines()) i / 2 else i) * dp(ICON + ICON_GAP)
+    private fun iconAlong(i: Int) = iconsStart + (if (twoLines() && i >= firstLine) i - firstLine else i) * dp(ICON + ICON_GAP)
 
     /**
-     * App [i]'s offset across the dock from its centre line: on two lines the pair sits either
-     * side of it, first app left or on top; an odd last app stays centred.
+     * App [i]'s offset across the dock from its centre line: on two lines the first sits left of it
+     * or above, the second right or below.
      */
     private fun iconAcross(i: Int): Float {
-        val n = apps.size
-        if (!twoLines(n) || (n % 2 == 1 && i == n - 1)) return 0f
-        return (if (i % 2 == 0) -0.5f else 0.5f) * dp(ICON + ICON_GAP)
+        if (!twoLines()) return 0f
+        return (if (i < firstLine) -0.5f else 0.5f) * dp(ICON + ICON_GAP)
     }
 
     /** Position of ([x], [y]) across the dock. */
@@ -526,7 +524,7 @@ class BarView(context: Context) : View(context) {
         // Generous targets: the full thickness of the dock.
         if (d >= sStart - dp(8f) && d <= sStart + dp(settingsLen() + 3f)) return Hit.Settings
         if (maxScroll > 0f && (d < sStart + dp(settingsLen() + settingsGap / 2f) || d > extent(rect) - dp(bottomInset / 2f))) return Hit.Empty
-        // On two lines each app owns its half of the thickness; a centred one, all of it.
+        // On two lines each app owns its half of the thickness.
         val a = across(x, y) - crossCenter(rect)
         for (i in apps.indices) {
             val start = iconAlong(i) - scroll

@@ -38,7 +38,7 @@ class LaunchShim(
     fun launchColour(c: android.content.ComponentName): Int {
         val fallback = Color.parseColor("#151718")
         return try {
-            val ai = context.packageManager.getActivityInfo(c, android.content.pm.PackageManager.ComponentInfoFlags.of(0L))
+            val ai = context.packageManager.getActivityInfo(c, 0)
             val themeRes = if (ai.theme != 0) ai.theme else ai.applicationInfo.theme
             val pc = context.createPackageContext(c.packageName, 0)
             val theme = pc.resources.newTheme().apply { applyStyle(themeRes, true) }

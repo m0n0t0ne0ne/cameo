@@ -11,7 +11,9 @@ An edge-bar app launcher for Nothing Phone that opens your apps as floating pop-
 - With Shizuku: brings a backgrounded app back as a pop-up, clears Nothing's floating bubbles and
   closes apps
 - Icon packs, fonts and bar styling in the settings screen, plus a custom icon for any app: a pack icon or your own picture, with its own glyph colour, background, plate colour and size
-- Reorder the dock by dragging; swipe an app left to remove it, with Undo
+- Choose which line each app sits on and reorder by dragging, numbered from the settings button; swipe an app left to remove it, with Undo
+- Place the bar pixel by pixel and lock it there
+- Changes are previewed first and reach the bar when you tap Apply
 - Starts again after a reboot
 
 ## Requirements
@@ -25,7 +27,7 @@ An edge-bar app launcher for Nothing Phone that opens your apps as floating pop-
 ## Install
 
 1. On your phone, download `Cameo.apk` from the [latest release](https://github.com/m0n0t0ne0ne/cameo/releases/latest) and open it. Allow your browser to install apps if Android asks.
-2. Open Cameo, pick your apps and tap Done.
+2. Open Cameo, pick your apps and tap Apply.
 3. Turn on Settings › Accessibility › Installed apps › Cameo. If the switch is greyed out ("Restricted
    setting"), go to Settings › Apps › Cameo › ⋮ › Allow restricted settings first.
 4. Optional: start [Shizuku](https://shizuku.rikka.app/) with Wireless debugging, then tap Allow in

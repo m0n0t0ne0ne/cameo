@@ -43,6 +43,16 @@
             </intent-filter>
         </activity>
 
+        <!-- The position panel, over the home screen. -->
+        <activity
+            android:name=".PositionActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Cameo.Over"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode" />
+
         <service
             android:name=".BarService"
             android:exported="false"

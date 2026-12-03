@@ -26,7 +26,6 @@ data class IconLook(
         const val BG_NONE = "none"
         const val BG_GLASS = "glass"
         const val BG_SOLID = "solid"
-        const val BG_BLUR = "blur"
 
         const val PLATE_GRAPHITE = "graphite"
         const val PLATE_WHITE = "white"
@@ -53,14 +52,20 @@ data class IconLook(
         fun decode(s: String?): IconLook? {
             val p = s?.split(',') ?: return null
             if (p.size != 4) return null
-            return IconLook(p[0], p[1], p[2], p[3])
+            // "blur" was a background once; glass is the closest to it.
+            return IconLook(p[0], if (p[1] == "blur") BG_GLASS else p[1], p[2], p[3])
         }
 
-        fun plateColour(context: Context, key: String) = when (key) {
+        /** [PLATES], then every colour of the current wallpaper (BarStyle.TONE_* keys). */
+        fun plates(context: Context, keep: String? = null) =
+            PLATES + BarStyle.wallpaperTones(context, keep).map { it.key to "Wallpaper · ${it.label}" }
+
+        fun plateColour(context: Context, key: String): Int = when (key) {
             PLATE_WHITE -> Color.WHITE
             PLATE_GREY -> Color.parseColor("#8E8E8E")
             PLATE_DARK -> Color.parseColor("#3D4043")
-            else -> context.getColor(android.R.color.system_neutral1_900)
+            PLATE_GRAPHITE -> context.getColor(android.R.color.system_neutral1_900)
+            else -> BarStyle.tone(context, key) ?: context.getColor(android.R.color.system_neutral1_900)
         }
     }
 }

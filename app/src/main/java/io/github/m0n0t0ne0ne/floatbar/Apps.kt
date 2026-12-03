@@ -71,7 +71,7 @@ object Apps {
     fun launchable(context: Context): List<AppEntry> {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+        return pm.queryIntentActivities(intent, 0)
             .asSequence()
             .filter { it.activityInfo.packageName != context.packageName }
             .map {
@@ -87,7 +87,7 @@ object Apps {
     }
 
     fun exists(context: Context, c: ComponentName): Boolean = try {
-        context.packageManager.getActivityInfo(c, PackageManager.ComponentInfoFlags.of(0L))
+        context.packageManager.getActivityInfo(c, 0)
         true
     } catch (_: PackageManager.NameNotFoundException) {
         false
@@ -105,7 +105,7 @@ object Apps {
     }
 
     /** The icon [source] stands for (ICONS_ORIGINAL, a pack, a pack icon or a picture); the app's own if it's missing. */
-    private fun sourceDrawable(context: Context, c: ComponentName, source: String, appIcon: Drawable?): Drawable? = when {
+    private fun sourceDrawable(context: Context, c: ComponentName, source: String): Drawable? = when {
         source.startsWith(Prefs.ICONS_PACK_PREFIX) ->
             IconPacks.icon(context, source.removePrefix(Prefs.ICONS_PACK_PREFIX), c)
         source.startsWith(Prefs.ICONS_PACK_ICON_PREFIX) -> {
@@ -117,14 +117,15 @@ object Apps {
                 java.io.File(customIconDir(context), source.removePrefix(Prefs.ICONS_IMAGE_PREFIX)).path
             )?.let { android.graphics.drawable.BitmapDrawable(context.resources, it) }
         else -> null
-    } ?: appIcon
+    } ?: try { context.packageManager.getActivityIcon(c) } catch (_: Exception) { null }
 
     /** [source] drawn in [look]: glyph colour, background, plate colour and size. */
     fun customIcon(context: Context, c: ComponentName, sizePx: Int, source: String, look: IconLook): Bitmap? {
-        val key = c.flattenToString() + "@" + sizePx + "@" + source + "@" + look.encode()
+        // The plate's actual colour is part of the key: a wallpaper colour changes with the wallpaper.
+        val plate = if (look.usesPlate) IconLook.plateColour(context, look.plate) else 0
+        val key = c.flattenToString() + "@" + sizePx + "@" + source + "@" + look.encode() + "@" + plate
         iconCache.get(key)?.let { return it }
-        val appIcon = try { context.packageManager.getActivityIcon(c) } catch (_: Exception) { null }
-        val src = sourceDrawable(context, c, source, appIcon) ?: return null
+        val src = sourceDrawable(context, c, source) ?: return null
 
         // The icon in its own colours, filling the square.
         val colour = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
@@ -134,9 +135,7 @@ object Apps {
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val half = sizePx / 2f
-        canvas.clipPath(Path().apply { addCircle(half, half, half, Path.Direction.CW) })
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val plate = IconLook.plateColour(context, look.plate)
 
         when (look.background) {
             IconLook.BG_SOLID -> canvas.drawCircle(half, half, half, Paint(paint).apply { color = plate })
@@ -152,19 +151,12 @@ object Apps {
                     style = Paint.Style.STROKE; strokeWidth = rim; color = 0x40FFFFFF
                 })
             }
-            IconLook.BG_BLUR -> {
-                // The icon's own colours, blurred (shrunk right down and stretched back) and dimmed a little.
-                val tiny = Bitmap.createScaledBitmap(colour, maxOf(4, sizePx / 12), maxOf(4, sizePx / 12), true)
-                val soft = Bitmap.createScaledBitmap(tiny, sizePx / 3, sizePx / 3, true)
-                val grow = sizePx * 0.2f
-                canvas.drawBitmap(soft, null, android.graphics.RectF(-grow, -grow, sizePx + grow, sizePx + grow), paint)
-                canvas.drawColor(0x40000000)
-            }
         }
 
         if (look.glyph == IconLook.GLYPH_ORIGINAL) {
             val frac = when (look.size) { IconLook.SIZE_SMALL -> 0.6f; IconLook.SIZE_MEDIUM -> 0.78f; else -> 1f }
             val d = sizePx * frac
+            canvas.clipPath(Path().apply { addCircle(half, half, half, Path.Direction.CW) })
             canvas.drawBitmap(colour, null, android.graphics.RectF(half - d / 2, half - d / 2, half + d / 2, half + d / 2), paint)
         } else {
             // Exactly Clear's White and Black: its glyph method, colours and sizes.
@@ -174,6 +166,10 @@ object Apps {
         iconCache.put(key, bmp)
         return bmp
     }
+
+    /** How icons are shown while choosing one, as in Clear: the white glyph alone. */
+    fun browseGlyph(context: Context, c: ComponentName, sizePx: Int, source: String) =
+        customIcon(context, c, sizePx, source, IconLook(glyph = IconLook.GLYPH_WHITE))
 
     /** Folder holding pictures chosen as app icons. */
     fun customIconDir(context: Context) = java.io.File(context.filesDir, "icons").apply { mkdirs() }
@@ -238,10 +234,14 @@ object Apps {
         return true
     }
 
+    /** Themed-icon layers came with Android 13. */
+    private fun monochrome(icon: AdaptiveIconDrawable): Drawable? =
+        if (android.os.Build.VERSION.SDK_INT >= 33) icon.monochrome else null
+
     /** The icon's logo alone, in [fg]: its monochrome layer, or the best guess at one. */
     private fun glyphOf(icon: Drawable, size: Int, fg: Int): Bitmap {
         val adaptive = icon as? AdaptiveIconDrawable
-        val mono = adaptive?.monochrome
+        val mono = adaptive?.let { monochrome(it) }
         return when {
             mono != null -> tintedLayer(mono, size, fg)
             // No monochrome layer: the foreground layer alone is usually the logo, with any
@@ -268,7 +268,7 @@ object Apps {
         var needsLuma = false
         fun copy(d: Drawable) = d.constantState?.newDrawable()?.mutate() ?: d.mutate()
         if (icon is AdaptiveIconDrawable) {
-            var layer = icon.monochrome
+            var layer = monochrome(icon)
             if (layer == null) {
                 layer = icon.foreground
                 needsLuma = true
